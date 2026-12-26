@@ -1,6 +1,7 @@
 import { io } from 'socket.io-client';
 import {
   ACTS,
+  BALANCE,
   FIELD_GUIDE_ANIMALS,
   PROTOCOL_VERSION,
   ROLES,
@@ -14,6 +15,7 @@ import {
   getWaveState,
 } from '@shared/terrain.js';
 import { SwarmEngine } from '@shared/swarmMath.js';
+import { loadGameAssets } from './render/AssetLoader.js';
 import { SceneManager } from './render/SceneManager.js';
 import { BeachWorld } from './render/BeachWorld.js';
 import { EggHatchSequence } from './render/EggHatchSequence.js';
@@ -25,6 +27,15 @@ import { VoiceManager } from './audio/VoiceManager.js';
 import { InputManager } from './input/InputManager.js';
 
 const $ = (id) => document.getElementById(id);
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 
 class BoilApp {
   constructor() {
@@ -38,6 +49,20 @@ class BoilApp {
     this.swarmRenderer = new TurtleSwarmRenderer(this.sceneMgr.scene, 1500);
     this.predatorModels = new PredatorModels(this.sceneMgr.scene);
     this.vfx = new VisualEffects(this.sceneMgr.scene);
+
+    // Preload Blender 5.3 sculpted PBR .glb models & seamless PBR textures immediately
+    const maxAniso = this.sceneMgr.renderer.capabilities.getMaxAnisotropy?.() || 8;
+    loadGameAssets(maxAniso).then((assets) => {
+      this.assets = assets;
+      this.beach.setAssets(assets);
+      this.swarmRenderer.setAssets(assets);
+      this.predatorModels.setAssets(assets);
+      this.vfx.setAssets(assets);
+      this.eggSeq.setAssets(assets);
+      if (this.screen === 'lobby') {
+        this.swarmRenderer.showLobbyEggs(this.lobbyState?.players || [], this.layout.nests[1], this.layout);
+      }
+    });
 
     // Audio & Voice
     this.sound = new SoundscapeEngine();
@@ -64,7 +89,9 @@ class BoilApp {
     this.myRole = ROLES.TURTLE;
     this.myTurtleId = -1;
     this.myActor = null;
+    this._renderActor = null;
     this.matchTime = 0;
+    this.renderTime = 0; // Continuous smooth 60–144 FPS clock phase-locked to server matchTime!
     this.actId = 1;
     this.sunlineZ = -540;
     this.activeLanterns = [false, false, false];
@@ -76,6 +103,7 @@ class BoilApp {
     this.hudAliveText = '';
     this.debugOpen = false;
     this.showSoundRadar = true;
+    this.legendVisible = true;
     this.pingMs = 0;
     this.fps = 60;
     this._fpsAccum = 0;
@@ -83,21 +111,33 @@ class BoilApp {
     this._lastFrameTs = performance.now();
     this._inputSendTimer = 0;
     this._trackTimer = 0;
+    this._swarmTrackTimer = 0;
+    this._kickTimer = 0;
     this._captionTimer = 0;
     this._bannerTimer = 0;
     this._radarEntries = [];
-    this._isSoloPending = false;
+    this._radarPool = [];
     this._soloRole = ROLES.TURTLE;
 
     // Input controller
     this.input = new InputManager(this.canvas, {
-      shouldLockPointer: () => this.screen === 'playing' && !this.myActor?.isSpectating && !this._anyModalOpen(),
+      isPlaying: () => this.screen === 'playing' && !this._anyModalOpen(),
+      isEggMode: () =>
+        this.screen === 'playing' &&
+        this.myActor?.role === ROLES.TURTLE &&
+        this.myActor?.state === TURTLE_STATE.EGG,
+      shouldLockPointer: () =>
+        this.screen === 'playing' && !this.myActor?.isSpectating && !this._anyModalOpen(),
       onHatchTap: () => this._onHatchTap(),
       onInteract: () => this._onInteract(),
       onAbility: () => this._onAbility(),
       onAttack: () => this._onAttack(),
       onChirp: (id, loud) => this._sendChirp(id, loud),
       onPtt: (active) => this.voice.setPtt(active),
+      onToggleLegend: () => {
+        this.legendVisible = !this.legendVisible;
+        $('hud-controls-legend')?.classList.toggle('collapsed', !this.legendVisible);
+      },
       onToggleDebug: () => {
         this.debugOpen = !this.debugOpen;
         $('debug-hud').classList.toggle('hidden', !this.debugOpen);
@@ -112,14 +152,18 @@ class BoilApp {
     this._bindSocketEvents();
     this._checkUrlJoinParam();
 
-    // Auto-start subtle ambient preview on resize & loop
+    const urlQuality = new URLSearchParams(window.location.search).get('quality');
+    if (urlQuality === 'ultra' || urlQuality === 'balanced' || urlQuality === 'laptop') {
+      this.sceneMgr.setQuality(urlQuality);
+      if ($('opt-quality')) $('opt-quality').value = urlQuality;
+    }
+
     window.addEventListener('resize', () => {
       this.sceneMgr.resize();
       this._syncTouchVisibility();
     });
     requestAnimationFrame((ts) => this._loop(ts));
 
-    // Periodic ping telemetry
     setInterval(() => {
       if (!this.socket.connected) return;
       const t0 = performance.now();
@@ -130,10 +174,38 @@ class BoilApp {
   }
 
   _syncTouchVisibility() {
+    // Only show touch joysticks on real touch devices during active non-spectating gameplay!
     const showTouch =
       this.screen === 'playing' &&
-      (this.input.isTouchDevice || window.innerWidth <= 900 || window.innerHeight <= 460);
+      this.input.isTouchDevice &&
+      !this.myActor?.isSpectating &&
+      this.myActor?.state !== TURTLE_STATE.EGG;
     $('touch-controls').classList.toggle('hidden', !showTouch);
+    this._syncTouchRoleButtons();
+  }
+
+  _syncTouchRoleButtons() {
+    const isPred = this.myRole !== ROLES.TURTLE;
+    const blendBtn = $('tbtn-blend');
+    const tuckBtn = $('tbtn-tuck');
+    const primBtn = $('tbtn-primary');
+    const diveBtn = $('tbtn-dive');
+    const intBtn = $('tbtn-interact');
+    if (!blendBtn || !primBtn) return;
+
+    if (isPred) {
+      blendBtn.innerHTML = 'ABILITY';
+      tuckBtn.classList.add('hidden');
+      primBtn.innerHTML = this.myRole === ROLES.SEAGULL ? 'DIVE<br />GRAB' : 'GRAB';
+      diveBtn.innerHTML = this.myRole === ROLES.SEAGULL ? 'CLIMB' : 'SPRINT';
+      intBtn.innerHTML = this.myRole === ROLES.RACCOON ? 'FLUSH' : 'SWAP';
+    } else {
+      blendBtn.innerHTML = 'CAMO';
+      tuckBtn.classList.remove('hidden');
+      primBtn.innerHTML = 'SPRINT';
+      diveBtn.innerHTML = 'DIVE';
+      intBtn.innerHTML = 'FLIP';
+    }
   }
 
   _anyModalOpen() {
@@ -142,11 +214,23 @@ class BoilApp {
     );
   }
 
+  _closeAllModals() {
+    ['modal-solo', 'modal-join', 'modal-guide', 'modal-settings'].forEach((id) => $(id).classList.add('hidden'));
+  }
+
   _playerName() {
     return ($('player-name-input').value || '').trim() || 'Hatchling';
   }
 
+  _resetMenuPreview() {
+    this.sceneMgr.setBiome(this.menuBiome);
+    this.layout = generateBeachLayout(1337, this.menuBiome);
+    this.beach.build(this.layout, this.menuBiome);
+    this.swarm.init(420, 1337, this.layout);
+  }
+
   _setScreen(name) {
+    const prev = this.screen;
     this.screen = name;
     $('screen-menu').classList.toggle('hidden', name !== 'menu');
     $('screen-menu').classList.toggle('active', name === 'menu');
@@ -156,6 +240,9 @@ class BoilApp {
 
     if (name !== 'playing' && document.pointerLockElement === this.canvas) {
       document.exitPointerLock?.();
+    }
+    if (name === 'menu' && prev !== 'menu') {
+      this._resetMenuPreview();
     }
     if (name === 'lobby') {
       this.swarmRenderer.showLobbyEggs(this.lobbyState?.players || [], this.layout.nests[1], this.layout);
@@ -171,11 +258,11 @@ class BoilApp {
     grid.innerHTML = FIELD_GUIDE_ANIMALS.map(
       (a) => `
       <article class="guide-card">
-        <span class="latin">${a.latin}</span>
-        <h3>${a.name}</h3>
-        <p><strong>Habitat:</strong> ${a.zone}</p>
-        <p>${a.summary}</p>
-        <p><strong>Controls:</strong> ${a.controls}</p>
+        <span class="latin">${escapeHtml(a.latin)}</span>
+        <h3>${escapeHtml(a.name)}</h3>
+        <p><strong>Habitat:</strong> ${escapeHtml(a.zone)}</p>
+        <p>${escapeHtml(a.summary)}</p>
+        <p><strong>Controls:</strong> ${escapeHtml(a.controls)}</p>
       </article>`
     ).join('');
   }
@@ -185,20 +272,28 @@ class BoilApp {
     document.addEventListener('pointerdown', unlockAudio, { once: true });
     document.addEventListener('keydown', unlockAudio, { once: true });
 
+    // Close modals with Escape or backdrop click
+    window.addEventListener('keydown', (e) => {
+      if (e.code === 'Escape' && this._anyModalOpen()) {
+        this._closeAllModals();
+      }
+    });
+    document.querySelectorAll('.modal').forEach((modal) => {
+      modal.addEventListener('click', (e) => {
+        if (e.target === modal) modal.classList.add('hidden');
+      });
+    });
+
     // Start menu biome preview chips
     document.querySelectorAll('.biome-chip').forEach((btn) => {
       btn.addEventListener('click', () => {
         document.querySelectorAll('.biome-chip').forEach((b) => b.classList.remove('active'));
         btn.classList.add('active');
         this.menuBiome = btn.dataset.biome;
-        this.sceneMgr.setBiome(this.menuBiome);
-        this.layout = generateBeachLayout(1337, this.menuBiome);
-        this.beach.build(this.layout, this.menuBiome);
-        this.swarm.init(420, 1337, this.layout);
+        this._resetMenuPreview();
       });
     });
 
-    // Main Menu buttons
     $('btn-solo').addEventListener('click', () => {
       this.sound.unlock();
       $('modal-solo').classList.remove('hidden');
@@ -250,8 +345,11 @@ class BoilApp {
     $('btn-hud-settings').addEventListener('click', () => $('modal-settings').classList.remove('hidden'));
     $('btn-hud-sound').addEventListener('click', () => {
       const muted = this.sound.volume > 0.05;
-      this.sound.setVolume(muted ? 0 : 0.8);
+      const nextVol = muted ? 0 : 0.8;
+      this.sound.setVolume(nextVol);
       $('btn-hud-sound').textContent = muted ? 'MUTE' : 'SFX';
+      $('opt-vol').value = String(Math.round(nextVol * 100));
+      $('opt-vol-val').textContent = String(Math.round(nextVol * 100));
     });
 
     document.querySelectorAll('[data-close]').forEach((btn) => {
@@ -271,7 +369,10 @@ class BoilApp {
     });
     $('btn-start-match').addEventListener('click', () => {
       this.socket.emit('start_match', {}, (res) => {
-        if (res?.error) alert(res.error);
+        if (res?.error) {
+          const tip = $('lan-tip-text');
+          if (tip) tip.textContent = res.error;
+        }
       });
     });
 
@@ -387,8 +488,10 @@ class BoilApp {
       this.sceneMgr.cameraBob = Number(e.target.value) / 100;
     });
     $('opt-vol').addEventListener('input', (e) => {
-      $('opt-vol-val').textContent = e.target.value;
-      this.sound.setVolume(Number(e.target.value) / 100);
+      const v = Number(e.target.value);
+      $('opt-vol-val').textContent = String(v);
+      this.sound.setVolume(v / 100);
+      $('btn-hud-sound').textContent = v <= 5 ? 'MUTE' : 'SFX';
     });
     $('opt-rumble').addEventListener('input', (e) => {
       $('opt-rumble-val').textContent = e.target.value;
@@ -412,35 +515,82 @@ class BoilApp {
       this._setScreen('menu');
     });
 
-    // Mobile Touch Joystick & Action Arc
+    // Mobile Touch Joystick & Role-Adaptive Action Buttons
     this.input.attachJoystickElement($('touch-joystick'), $('touch-knob'));
-    const bindTouchHold = (id, key) => {
-      const el = $(id);
-      el.addEventListener('pointerdown', (e) => {
-        e.preventDefault();
-        this.input.touchButtons[key] = true;
-        el.classList.add('active');
-        if (key === 'attack') this._onAttack();
-      });
-      const up = () => {
-        this.input.touchButtons[key] = false;
-        el.classList.remove('active');
-      };
-      el.addEventListener('pointerup', up);
-      el.addEventListener('pointercancel', up);
+
+    // Blend / Ability button (toggle for Turtle camo, press for Predator ability)
+    $('tbtn-blend').addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      if (this.myRole !== ROLES.TURTLE) {
+        this._onAbility();
+      } else {
+        this.input.touchButtons.blend = !this.input.touchButtons.blend;
+        $('tbtn-blend').classList.toggle('active', this.input.touchButtons.blend);
+      }
+    });
+
+    // Tuck button (toggle for Turtles so right thumb remains free to look!)
+    $('tbtn-tuck').addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      this.input.touchButtons.tuck = !this.input.touchButtons.tuck;
+      $('tbtn-tuck').classList.toggle('active', this.input.touchButtons.tuck);
+    });
+
+    // Primary button: Sprint for Turtles, Grab/Dive-Attack for Predators!
+    const primEl = $('tbtn-primary');
+    primEl.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      if (this.myRole !== ROLES.TURTLE) {
+        this.input.touchButtons.attack = true;
+        this._onAttack();
+      } else {
+        this.input.touchButtons.sprint = true;
+      }
+      primEl.classList.add('active');
+    });
+    const primUp = () => {
+      this.input.touchButtons.attack = false;
+      this.input.touchButtons.sprint = false;
+      primEl.classList.remove('active');
     };
-    bindTouchHold('tbtn-blend', 'blend');
-    bindTouchHold('tbtn-tuck', 'tuck');
-    bindTouchHold('tbtn-primary', 'sprint');
-    bindTouchHold('tbtn-dive', 'dive');
+    primEl.addEventListener('pointerup', primUp);
+    primEl.addEventListener('pointercancel', primUp);
+
+    // Dive / Fly / Sprint button
+    const diveEl = $('tbtn-dive');
+    diveEl.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      if (this.myRole === ROLES.TURTLE || this.myRole === ROLES.SEAGULL) {
+        this.input.touchButtons.dive = true;
+      } else {
+        this.input.touchButtons.sprint = true;
+      }
+      diveEl.classList.add('active');
+    });
+    const diveUp = () => {
+      this.input.touchButtons.dive = false;
+      this.input.touchButtons.sprint = false;
+      diveEl.classList.remove('active');
+    };
+    diveEl.addEventListener('pointerup', diveUp);
+    diveEl.addEventListener('pointercancel', diveUp);
+
     $('tbtn-interact').addEventListener('pointerdown', (e) => {
       e.preventDefault();
       this._onInteract();
     });
+
+    // Toggle Gyro ON/OFF cleanly!
     $('tbtn-gyro').addEventListener('click', async () => {
-      const ok = await this.input.enableGyro();
-      $('tbtn-gyro').classList.toggle('active', ok);
-      this._showCaption(ok ? '[Gyro Steering On]' : '[Gyro Requires HTTPS Phone]');
+      if (this.input.gyroEnabled) {
+        this.input.disableGyro();
+        $('tbtn-gyro').classList.remove('active');
+        this._showCaption('[Gyro Steering Off]');
+      } else {
+        const ok = await this.input.enableGyro();
+        $('tbtn-gyro').classList.toggle('active', ok);
+        this._showCaption(ok ? '[Gyro Steering On]' : '[Gyro Requires HTTPS Phone]');
+      }
     });
   }
 
@@ -510,10 +660,10 @@ class BoilApp {
           (rm) => `
           <div class="room-row">
             <div>
-              <strong>${rm.code}</strong> · ${rm.hostName}
-              <div class="muted-copy">${rm.playerCount} players · ${rm.biome.replace(/_/g, ' ')}</div>
+              <strong>${escapeHtml(rm.code)}</strong> · ${escapeHtml(rm.hostName)}
+              <div class="muted-copy">${Number(rm.playerCount)} players · ${escapeHtml(String(rm.biome).replace(/_/g, ' '))}</div>
             </div>
-            <button class="btn btn-secondary btn-sm" data-quick-join="${rm.code}">Join</button>
+            <button class="btn btn-secondary btn-sm" data-quick-join="${escapeHtml(rm.code)}">Join</button>
           </div>`
         )
         .join('');
@@ -537,7 +687,7 @@ class BoilApp {
     const sel = $('lan-iface-select');
     if (sel.options.length === 0 && info.interfaces) {
       sel.innerHTML = info.interfaces
-        .map((it) => `<option value="${it.address}">${it.address} (${it.name})</option>`)
+        .map((it) => `<option value="${escapeHtml(it.address)}">${escapeHtml(it.address)} (${escapeHtml(it.name)})</option>`)
         .join('');
     }
     $('lan-tip-text').textContent = info.tips?.micNote || '';
@@ -576,9 +726,14 @@ class BoilApp {
       $('lobby-code').textContent = state.code;
       $('lobby-player-count').textContent = `${state.players.length} ${state.players.length === 1 ? 'player' : 'players'}`;
       $('btn-start-match').classList.toggle('hidden', !this.isHost);
-      $('host-settings-panel').style.opacity = this.isHost ? '1' : '0.6';
 
-      // Keep lobby dropdowns synced to room state (e.g. biome picked on Start Menu!)
+      // Actually disable host-only controls for guests (not just opacity!)
+      const hostPanel = $('host-settings-panel');
+      hostPanel.style.opacity = this.isHost ? '1' : '0.6';
+      hostPanel.querySelectorAll('select, input').forEach((el) => {
+        el.disabled = !this.isHost;
+      });
+
       if (state.settings) {
         $('setting-mode').value = state.settings.mode;
         $('setting-biome').value = state.settings.biome;
@@ -591,9 +746,9 @@ class BoilApp {
         .map(
           (p) => `
           <li class="player-item">
-            <span>${p.name} ${p.isHost ? '· Host' : ''}</span>
+            <span>${escapeHtml(p.name)} ${p.isHost ? '· Host' : ''}</span>
             <span class="badge ${p.ready ? 'ready' : ''}">
-              ${p.preferredRole} ${p.ready ? '✓' : ''}
+              ${escapeHtml(p.preferredRole)} ${p.ready ? '✓' : ''}
             </span>
           </li>`
         )
@@ -611,21 +766,28 @@ class BoilApp {
       this.myRole = snap.myRole;
       this.myTurtleId = snap.myTurtleId;
       this.matchTime = snap.matchTime || 0;
+      this.renderTime = this.matchTime;
       this.actId = snap.actId || 1;
       this.friends = snap.friends || [];
       this.activeLanterns = [false, false, false];
       this.fogActive = false;
+      this._radarEntries = [];
+      this._bannerTimer = 0;
+      this._captionTimer = 0;
+      $('director-banner').classList.add('hidden');
+      $('captions-box').classList.add('hidden');
 
       this.sceneMgr.setBiome(snap.biome);
       this.beach.build(this.layout, snap.biome);
       this.predatorModels.setSoftCrab(Boolean(snap.settings?.softCrab || $('opt-soft-crab').checked));
 
-      // Initialize local flat typed-array swarm identically from server snapshot
-      this.swarm.count = snap.totalTurtles;
+      // CRITICAL FIX: Properly initialize SwarmEngine with server seed & totalTurtles BEFORE overlaying
+      // initial snapshot so ALL 800-1,500 turtles have valid speed/timer/quirk/phase (ZERO frozen swarm!)
+      this.swarm.init(snap.totalTurtles, snap.seed, this.layout, snap.myTurtleId >= 0 ? [snap.myTurtleId] : []);
       for (let i = 0; i < snap.totalTurtles; i++) {
         this.swarm.x[i] = snap.swarmInit.x[i];
         this.swarm.z[i] = snap.swarmInit.z[i];
-        this.swarm.y[i] = getBeachHeight(this.swarm.x[i], this.swarm.z[i], this.layout) + 0.5;
+        this.swarm.y[i] = getBeachHeight(this.swarm.x[i], this.swarm.z[i], this.layout) + 0.35;
         this.swarm.yaw[i] = snap.swarmInit.yaw[i];
         this.swarm.state[i] = snap.swarmInit.state[i];
         this.swarm.tint[i] = snap.swarmInit.tint[i];
@@ -637,12 +799,19 @@ class BoilApp {
         x: snap.mySpawn.x,
         y: snap.mySpawn.y,
         z: snap.mySpawn.z,
+        vx: 0,
+        vy: 0,
+        vz: 0,
         yaw: snap.mySpawn.yaw || 0,
+        gaitPhase: 0,
+        surface: 'nest',
         state: snap.myRole === ROLES.TURTLE ? TURTLE_STATE.EGG : 0,
         eggProgress: 0,
         stamina: 100,
+        sprintExhausted: false,
         hydration: 100,
-        diveOxygen: 2.8,
+        diveOxygen: BALANCE.MAX_DIVE_SEC,
+        carryStruggle: 0,
         dead: false,
         survived: false,
         isSpectating: false,
@@ -651,10 +820,15 @@ class BoilApp {
         stuffed: 0,
         abilityCd: 0,
         carrying: false,
+        diving: false,
         burrowed: false,
         surfSwapReady: false,
       };
+      this._renderActor = { ...this.myActor };
       this.input.yaw = this.myActor.yaw;
+      this.input.pitch = 0.08;
+      this.input.touchButtons.blend = false;
+      this.input.touchButtons.tuck = false;
 
       const isPred = snap.myRole !== ROLES.TURTLE;
       $('hud-turtle-meters').classList.toggle('hidden', isPred);
@@ -667,6 +841,11 @@ class BoilApp {
     this.socket.on('tick_state', (st) => {
       if (this.screen !== 'playing') return;
       this.matchTime = st.t;
+      // Gently lock continuous renderTime toward authoritative server matchTime (no 30 Hz freeze!)
+      const drift = st.t - this.renderTime;
+      if (Math.abs(drift) > 0.35) this.renderTime = st.t;
+      else this.renderTime += drift * 0.25;
+
       this.actId = st.act;
       this.sunlineZ = st.sunZ;
       this.fogActive = st.fog;
@@ -677,30 +856,45 @@ class BoilApp {
       this.friends = st.friends || [];
 
       if (st.me) {
+        const prevState = this.myActor?.state;
         this.myActor = { ...this.myActor, ...st.me };
         this.myRole = st.me.role;
         const isPred = this.myRole !== ROLES.TURTLE;
         $('hud-turtle-meters').classList.toggle('hidden', isPred);
         $('hud-pred-meters').classList.toggle('hidden', !isPred);
-      }
-
-      // Apply rolling-slice swarm reconciliation (smoothly heals drift without jitter!)
-      if (st.slice) {
-        for (let k = 0; k < st.slice.length; k += 6) {
-          const id = st.slice[k];
-          if (id < 0 || id >= this.swarm.count) continue;
-          const sx = st.slice[k + 1] / 10;
-          const sz = st.slice[k + 2] / 10;
-          this.swarm.x[id] += (sx - this.swarm.x[id]) * 0.65;
-          this.swarm.z[id] += (sz - this.swarm.z[id]) * 0.65;
-          this.swarm.yaw[id] = st.slice[k + 3] / 10;
-          this.swarm.state[id] = st.slice[k + 4];
-          this.swarm.wetness[id] = st.slice[k + 5] / 100;
-          this.swarm.y[id] = getBeachHeight(this.swarm.x[id], this.swarm.z[id], this.layout) + 0.5;
+        if (prevState !== this.myActor.state) {
+          this._syncTouchVisibility();
         }
       }
 
-      // Alive bitmask self-healing
+      // Smooth rolling-slice swarm reconciliation (handles stride 7 with yaw/100 & y/10!)
+      if (st.slice) {
+        const stride = st.sliceStride || 6;
+        const yawDiv = stride >= 7 ? 100 : 10;
+        for (let k = 0; k < st.slice.length; k += stride) {
+          const id = st.slice[k];
+          if (id < 0 || id >= this.swarm.count || id === this.myTurtleId) continue;
+          const sx = st.slice[k + 1] / 10;
+          const sz = st.slice[k + 2] / 10;
+          const syaw = st.slice[k + 3] / yawDiv;
+          // Gentle reconciliation avoids jarring jumps while staying tight with server
+          this.swarm.x[id] += (sx - this.swarm.x[id]) * 0.45;
+          this.swarm.z[id] += (sz - this.swarm.z[id]) * 0.45;
+          let dy = syaw - this.swarm.yaw[id];
+          while (dy > Math.PI) dy -= Math.PI * 2;
+          while (dy < -Math.PI) dy += Math.PI * 2;
+          this.swarm.yaw[id] += dy * 0.55;
+          this.swarm.state[id] = st.slice[k + 4];
+          this.swarm.wetness[id] = st.slice[k + 5] / 100;
+          if (stride >= 7) {
+            const sy = st.slice[k + 6] / 10;
+            this.swarm.y[id] += (sy - this.swarm.y[id]) * 0.5;
+          } else {
+            this.swarm.y[id] = getBeachHeight(this.swarm.x[id], this.swarm.z[id], this.layout) + 0.35 + this.swarm.stackY[id];
+          }
+        }
+      }
+
       if (st.aliveMask) {
         for (let i = 0; i < this.swarm.count; i++) {
           const alive = (st.aliveMask[i >> 3] & (1 << (i & 7))) !== 0;
@@ -742,6 +936,7 @@ class BoilApp {
         if (spawn) Object.assign(this.myActor, spawn);
       }
       this._updateControlsLegend();
+      this._syncTouchVisibility();
     });
 
     this.socket.on('returned_to_lobby', () => this._setScreen('lobby'));
@@ -755,55 +950,91 @@ class BoilApp {
 
   _handleGameEvent(ev) {
     if (ev.type === 'chirp' || ev.type === 'spirit_chirp') {
-      this.sound.playChirp(ev.chirpId, ev.loud);
+      // Avoid double audio slapback for our own local chirp
+      if (ev.actorId !== this.myId) {
+        this.sound.playChirp(ev.chirpId, ev.loud, ev.x, ev.z);
+      }
       this.vfx.spawnRipple(ev.x, ev.z, ev.loud ? 160 : 60, ev.loud ? 0xd98a3c : 0x4ca89f, this.layout);
       this._pushRadarPing(ev.x, ev.z, ev.loud ? '#d98a3c' : '#4ca89f');
     } else if (ev.type === 'noise_ripple') {
       this.vfx.spawnRipple(ev.x, ev.z, Math.min(220, ev.radius * 0.45), ev.loud ? 0xc95f4a : 0xd98a3c, this.layout);
       this._pushRadarPing(ev.x, ev.z, '#c95f4a');
       this._showCaption('[Loud Sound Rippling Across Sand]');
+    } else if (ev.type === 'predator_telegraph') {
+      // Readable danger warning: pulsing warm ring + directional swoosh/rumble!
+      this.sound.playTelegraphWarning(ev.role, ev.x, ev.z);
+      this.vfx.spawnRipple(ev.x, ev.z, ev.role === ROLES.SEAGULL ? 52 : 38, 0xe86c52, this.layout, 0.72);
+      if (this.myActor && Math.hypot(ev.x - this.myActor.x, ev.z - this.myActor.z) < 70) {
+        this._showCaption(ev.role === ROLES.SEAGULL ? '[GULL SWOOPING! PRESS C TO TUCK!]' : '[SAND TREMOR — CRAB AMBUSH!]');
+      }
+    } else if (ev.type === 'close_call') {
+      this.sound.playCloseCall();
+      this.sceneMgr.addShake(0.65);
+      const msg =
+        ev.kind === 'wave_duck'
+          ? '[WAVE DUCKED! +Stamina]'
+          : ev.kind === 'tuck_deflect'
+            ? '[GULL DEFLECTED BY SHELL TUCK!]'
+            : '[CLOSE CALL! +Adrenaline Stamina]';
+      this._showCaption(msg);
+    } else if (ev.type === 'wave_tumble') {
+      this.sound.playSplash(ev.x, ev.z);
+      this.sceneMgr.addShake(1.6);
+      this.input.rumble(180, 0.5, 0.7);
+      this.vfx.spawnSplash(ev.x, getBeachHeight(ev.x, ev.z, this.layout) + 2, ev.z, 22);
+      this._showCaption('[TUMBLED BY BREAKER! HOLD SPACE TO DIVE UNDER WAVES!]');
+    } else if (ev.type === 'carry_escaped') {
+      this.sound.playFlipSuccess();
+      this.vfx.spawnSandPuff(ev.x, getBeachHeight(ev.x, ev.z, this.layout) + 2, ev.z, 0xe8d9be, 20);
+      if (ev.victimId === this.myId) this._showCaption('[WRIGGLED FREE! RUN!]');
     } else if (ev.type === 'gull_screech') {
-      this.sound.playGullScreech();
+      this.sound.playGullScreech(ev.x, ev.z);
       this.vfx.spawnRipple(ev.x, ev.z, 190, 0xf4ede1, this.layout);
       this._showCaption('[Gull Screech — Swarm Scattering!]');
       this._pushRadarPing(ev.x, ev.z, '#f4ede1');
     } else if (ev.type === 'sealion_bark') {
-      this.sound.playSeaLionBark();
+      this.sound.playSeaLionBark(ev.x, ev.z);
       this.vfx.spawnRipple(ev.x, ev.z, 210, 0x89c4d1, this.layout);
       this._showCaption('[Sea Lion Barked — Gulls Retreating!]');
     } else if (ev.type === 'ai_eaten' || ev.type === 'human_grabbed') {
-      this.sound.playGrabSnap();
+      this.sound.playGrabSnap(ev.x, ev.z);
       this.vfx.spawnSandPuff(ev.x, getBeachHeight(ev.x, ev.z, this.layout) + 2, ev.z, 0xdccbb0, 18);
       if (ev.victimId === this.myId) {
-        this.sceneMgr.addShake(2.8);
+        this.sceneMgr.addShake(2.4);
         this.input.rumble(260, 0.7, 0.9);
-        this._showCaption(`[Grabbed by ${ev.predatorRole}! Struggle!]`);
-      } else if (ev.penaltyType === 'stuffed') {
+        this._showCaption(`[Grabbed by ${ev.predatorRole}! Mash SPACE to wriggle free!]`);
+      } else if (ev.penaltyType === 'stuffed' && ev.actorId === this.myId) {
         this._showCaption('[STUFFED! Digesting AI bots — slowed down!]');
       }
+    } else if (ev.type === 'grab_miss' && ev.actorId === this.myId) {
+      this.vfx.spawnSandPuff(ev.x, getBeachHeight(ev.x, ev.z, this.layout) + 1.5, ev.z, 0xdccbb0, 10);
+      if (ev.reason === 'too_high') this._showCaption('[HOLD LMB TO DIVE LOWER BEFORE GRABBING!]');
+    } else if (ev.type === 'seaweed_flushed' || ev.type === 'driftwood_flipped') {
+      this.vfx.spawnSandPuff(ev.x, getBeachHeight(ev.x, ev.z, this.layout) + 2, ev.z, 0x5c6f52, 16);
+    } else if (ev.type === 'role_swapped' && ev.actorId === this.myId) {
+      this.myRole = ev.newRole;
+      this._updateControlsLegend();
+      this._syncTouchVisibility();
     } else if (ev.type === 'friend_flipped') {
       this.sound.playFlipSuccess();
       this._showCaption('[Rescued an upside-down hatchling!]');
     } else if (ev.type === 'hatched' && ev.actorId === this.myId) {
-      this.sound.playEggCrack();
       this.input.rumble(140, 0.5, 0.7);
-      this.vfx.spawnSandPuff(ev.x, this.myActor.y + 2, ev.z, 0xe8d9be, 22);
+      this.vfx.spawnSandPuff(ev.x, (this.myActor?.y || 30) + 2, ev.z, 0xe8d9be, 26);
     } else if (ev.type === 'human_escaped' && ev.actorId === this.myId) {
       this.sound.playVictory();
       this._showCaption('[YOU REACHED THE SARGASSUM RAFT!]');
     } else if (ev.type === 'ai_knocked_flip' && ev.victimId === this.myId) {
-      this.sceneMgr.addShake(2.0);
+      this.sceneMgr.addShake(1.8);
       this.input.rumble(200, 0.5, 0.8);
-      this._showCaption(`[Flipped by wild ${ev.role}! Rock A/D!]`);
+      this._showCaption(`[Flipped by wild ${ev.role}! Tap A/D or SPACE to right yourself!]`);
     }
   }
 
   _pushRadarPing(tx, tz, color) {
     if (!this.myActor || !this.showSoundRadar) return;
-    const dx = tx - this.myActor.x;
-    const dz = tz - this.myActor.z;
-    const angle = Math.atan2(dx, dz) - this.input.yaw;
-    this._radarEntries.push({ angle, color, life: 1.5 });
+    // Store world (tx, tz) so bearing updates dynamically as player turns camera!
+    this._radarEntries.push({ tx, tz, color, life: 1.5, maxLife: 1.5 });
   }
 
   _showCaption(text) {
@@ -818,7 +1049,12 @@ class BoilApp {
     if (this.screen !== 'playing' || !this.myActor) return;
     if (this.myActor.role === ROLES.TURTLE && this.myActor.state === TURTLE_STATE.EGG) {
       this.sound.playEggCrack();
-      this.sceneMgr.addShake(0.8);
+      this.sceneMgr.addShake(0.65);
+      this.socket.emit('player_action', { type: 'hatch_tap' });
+    } else if (
+      this.myActor.role === ROLES.TURTLE &&
+      (this.myActor.state === TURTLE_STATE.CARRIED || this.myActor.state === TURTLE_STATE.FLIPPED)
+    ) {
       this.socket.emit('player_action', { type: 'hatch_tap' });
     }
   }
@@ -842,7 +1078,9 @@ class BoilApp {
   _onAttack() {
     if (this.screen !== 'playing' || !this.myActor) return;
     if (this.myActor.role === ROLES.TURTLE) {
-      if (this.myActor.state === TURTLE_STATE.EGG) this._onHatchTap();
+      if (this.myActor.state === TURTLE_STATE.EGG || this.myActor.state === TURTLE_STATE.CARRIED) {
+        this._onHatchTap();
+      }
       return;
     }
     const sx = this.myActor.x;
@@ -869,17 +1107,17 @@ class BoilApp {
     const el = $('hud-controls-legend');
     if (this.myRole === ROLES.TURTLE) {
       el.textContent = this.input.trackpadMode
-        ? 'W/S Move · A/D Steer · Q/E Orbit · Shift Sprint · F AI Camo · C Tuck · Space Dive'
-        : 'WASD Move · Mouse Look · Shift Sprint · F AI Camo · C Tuck · E Flip Friend · Space Dive';
+        ? 'W/S Move · A/D Steer · Q/E Orbit · Shift Sprint · F Camo · C Tuck · Space Dive · H Hide'
+        : 'WASD Move · Mouse Look · Shift Sprint · F Camo · C Tuck · E Flip · Space Dive · H Hide';
     } else {
       el.textContent =
         this.myRole === ROLES.SEAGULL
-          ? 'WASD/Mouse Glide · Space Climb · Click Dive-Grab · Q Screech'
+          ? 'WASD/Mouse Glide · Space Climb · Hold LMB Stoop-Dive & Grab · Q/RMB Screech'
           : this.myRole === ROLES.CRAB
-            ? 'WASD Scuttle · Click Grab · Q Burrow · E Swap Shark (Surf)'
+            ? 'WASD Scuttle · LMB Grab · Q/RMB Burrow · E Swap Shark (Surf)'
             : this.myRole === ROLES.RACCOON
-              ? 'WASD Run · Click Grab · Q Keen Ears · E Flip Kelp/Lantern'
-              : 'WASD Swim · Click Lunge · Q Electro-Sense';
+              ? 'WASD Prowl · LMB Grab · Q/RMB Keen Ears · E Flip Kelp/Driftwood/Lantern'
+              : 'WASD Swim · LMB Lunge · Q/RMB Electro-Sense';
     }
   }
 
@@ -898,13 +1136,26 @@ class BoilApp {
     ring.classList.toggle('loud', snr >= 22);
     $('hud-mic-label').textContent = snr >= 22 ? 'ALERT' : snr >= 10 ? 'TALK' : 'QUIET';
 
-    // Environmental vignette overlay
+    // Environmental vignette overlay (underwater, danger, dehydrated, burrowed)
     const overlay = $('env-overlay');
     const isUnder = this.myActor?.state === TURTLE_STATE.DIVE;
     overlay.classList.toggle('underwater', isUnder);
     overlay.classList.toggle('danger', this.myActor?.state === TURTLE_STATE.CARRIED);
+    overlay.classList.toggle('dehydrated', this.myActor?.role === ROLES.TURTLE && (this.myActor?.hydration ?? 100) < 28);
+    overlay.classList.toggle('burrowed', Boolean(this.myActor?.burrowed));
 
     if (!this.myActor) return;
+
+    // Coastline Journey Progress bar (Nest -385 -> Sargassum Extraction 500)
+    const progWrap = $('hud-journey-wrap');
+    if (progWrap) {
+      const showProg = this.myActor.role === ROLES.TURTLE && !this.myActor.dead && !this.myActor.survived;
+      progWrap.classList.toggle('hidden', !showProg);
+      if (showProg) {
+        const pct = Math.max(0, Math.min(100, ((this.myActor.z - WORLD.NEST_Z) / (WORLD.EXTRACTION_Z - WORLD.NEST_Z)) * 100));
+        $('hud-journey-fill').style.width = `${pct.toFixed(1)}%`;
+      }
+    }
 
     // Egg Hatch prompt
     const inEgg = this.myActor.role === ROLES.TURTLE && this.myActor.state === TURTLE_STATE.EGG;
@@ -913,10 +1164,17 @@ class BoilApp {
       $('egg-bar-fill').style.width = `${Math.round((this.myActor.eggProgress || 0) * 100)}%`;
     }
 
-    // Turtle vs Predator meters
+    // Turtle vs Predator meters (incl. Dive Oxygen bar!)
     if (this.myActor.role === ROLES.TURTLE) {
       $('bar-stamina').style.width = `${this.myActor.stamina}%`;
+      $('bar-stamina').classList.toggle('exhausted', Boolean(this.myActor.sprintExhausted));
       $('bar-hydration').style.width = `${this.myActor.hydration}%`;
+      const oxyRow = $('row-oxygen');
+      if (oxyRow) {
+        const inSurfZone = this.myActor.z > 140 || this.myActor.diveOxygen < BALANCE.MAX_DIVE_SEC - 0.1;
+        oxyRow.classList.toggle('hidden', !inSurfZone);
+        $('bar-oxygen').style.width = `${Math.round(((this.myActor.diveOxygen ?? BALANCE.MAX_DIVE_SEC) / BALANCE.MAX_DIVE_SEC) * 100)}%`;
+      }
     } else {
       const pips = document.querySelectorAll('#belly-pips .pip');
       pips.forEach((p, idx) => p.classList.toggle('full', idx < (this.myActor.bellyPips || 0)));
@@ -927,20 +1185,24 @@ class BoilApp {
             ? `CHEWING (${this.myActor.eatLock}s)`
             : this.myActor.carrying
               ? 'CARRYING PREY!'
-              : this.myActor.abilityCd > 0
-                ? `ABILITY ${this.myActor.abilityCd}s`
-                : 'READY TO HUNT';
+              : this.myActor.burrowed
+                ? 'BURROWED · AMBUSH READY'
+                : this.myActor.abilityCd > 0
+                  ? `ABILITY ${this.myActor.abilityCd}s`
+                  : 'READY TO HUNT';
     }
 
-    // Contextual center prompt
+    // Contextual top-center prompt (NEVER covers the turtle shell!)
     const ctxEl = $('context-prompt');
     let prompt = '';
-    if (this.myActor.state === TURTLE_STATE.FLIPPED) {
-      prompt = `FLIPPED! TAP A/D TO ROCK UPRIGHT (${Math.round((this.myActor.selfRightProg || 0) * 100)}%)`;
+    if (this.myActor.state === TURTLE_STATE.CARRIED) {
+      prompt = `GRABBED! MASH [SPACE] TO WRIGGLE FREE (${Math.round((this.myActor.carryStruggle || 0) * 100)}%)`;
+    } else if (this.myActor.state === TURTLE_STATE.FLIPPED) {
+      prompt = `FLIPPED! TAP [A/D] OR [SPACE] TO RIGHT YOURSELF (${Math.round((this.myActor.selfRightProg || 0) * 100)}%)`;
     } else if (this.myActor.surfSwapReady) {
       prompt = 'THE SWARM REACHES THE SURF — PRESS [E] TO BECOME REEF SHARK';
-    } else if (this.myActor.role === ROLES.TURTLE && this.myActor.z > 165 && !this.myActor.dead) {
-      prompt = 'SWIM TO THE GLOWING SARGASSUM RAFT · HOLD [SPACE] TO DIVE';
+    } else if (this.myActor.role === ROLES.TURTLE && this.myActor.z > 165 && !this.myActor.dead && !this.myActor.survived) {
+      prompt = 'SWIM TO THE SARGASSUM KELP RAFT · HOLD [SPACE] TO DIVE UNDER BREAKERS';
     } else if (this.myActor.role === ROLES.TURTLE && !this.myActor.dead) {
       const nearFlip = this.friends.some((f) => f.flipped && Math.hypot(f.x - this.myActor.x, f.z - this.myActor.z) < 42);
       if (nearFlip) prompt = '[E] FLIP YOUR FRIEND UPRIGHT!';
@@ -957,6 +1219,43 @@ class BoilApp {
     }
   }
 
+  _updateSoundRadar(dt) {
+    const radarEl = $('sound-radar');
+    if (!radarEl || !this.myActor) return;
+
+    for (let i = this._radarEntries.length - 1; i >= 0; i--) {
+      this._radarEntries[i].life -= dt;
+      if (this._radarEntries[i].life <= 0) this._radarEntries.splice(i, 1);
+    }
+
+    // Reuse pooled DOM pip nodes (zero per-frame innerHTML thrashing!)
+    while (this._radarPool.length < this._radarEntries.length) {
+      const span = document.createElement('span');
+      span.className = 'radar-pip';
+      radarEl.appendChild(span);
+      this._radarPool.push(span);
+    }
+
+    for (let i = 0; i < this._radarPool.length; i++) {
+      const node = this._radarPool[i];
+      if (i < this._radarEntries.length) {
+        const p = this._radarEntries[i];
+        const dx = p.tx - this.myActor.x;
+        const dz = p.tz - this.myActor.z;
+        // Corrected bearing sign: right-side sounds appear on the right side of the ring!
+        const relAngle = this.input.yaw - Math.atan2(dx, dz);
+        const rx = Math.sin(relAngle) * 96;
+        const ry = -Math.cos(relAngle) * 96;
+        node.style.display = 'block';
+        node.style.transform = `translate(${rx.toFixed(1)}px,${ry.toFixed(1)}px)`;
+        node.style.background = p.color;
+        node.style.opacity = String((p.life / p.maxLife).toFixed(2));
+      } else {
+        node.style.display = 'none';
+      }
+    }
+  }
+
   _renderEndScreen(summary) {
     $('end-headline').textContent = summary.turtlesWon
       ? 'The Generation Reaches the Deep'
@@ -965,16 +1264,52 @@ class BoilApp {
       `${summary.escapedTurtles} of ${summary.totalHumans} human hatchlings escaped (quota ${summary.quotaNeeded}) · ` +
       `${summary.aiEscaped} of ${summary.aiTotal} AI turtles reached the Sargassum raft in ${summary.durationSec}s.`;
 
+    $('btn-rematch').textContent = this.isHost ? 'Next Beach!' : 'Back to Nest';
+
     $('awards-grid').innerHTML = (summary.awards || [])
       .map(
-        (aw) => `
-        <div class="award-card">
-          <div class="award-title">${aw.title}</div>
-          <div class="award-winner">${aw.winner}</div>
-          <div class="award-stat">${aw.stat}</div>
+        (aw, idx) => `
+        <div class="award-card" style="animation-delay:${idx * 90}ms">
+          <div class="award-title">${escapeHtml(aw.title)}</div>
+          <div class="award-winner">${escapeHtml(aw.winner)}</div>
+          <div class="award-stat">${escapeHtml(aw.stat)}</div>
         </div>`
       )
       .join('');
+  }
+
+  _stepClientPrediction(dt) {
+    if (!this.myActor || !this._renderActor) return;
+    // Extrapolate local actor smoothly at 60-144 FPS using server velocity + exponential reconciliation!
+    const a = this.myActor;
+    const r = this._renderActor;
+
+    const predX = a.x + (a.vx || 0) * Math.min(0.05, dt);
+    const predZ = a.z + (a.vz || 0) * Math.min(0.05, dt);
+    const kPos = 1 - Math.exp(-18 * dt);
+    const kYaw = 1 - Math.exp(-18 * dt);
+
+    r.x += (predX - r.x) * kPos;
+    r.y += (a.y - r.y) * kPos;
+    r.z += (predZ - r.z) * kPos;
+    let dy = (a.yaw || 0) - (r.yaw || 0);
+    while (dy > Math.PI) dy -= Math.PI * 2;
+    while (dy < -Math.PI) dy += Math.PI * 2;
+    r.yaw += dy * kYaw;
+
+    // Copy non-positional status fields immediately
+    r.role = a.role;
+    r.vx = a.vx;
+    r.vy = a.vy;
+    r.vz = a.vz;
+    r.state = a.state;
+    r.gaitPhase = a.gaitPhase;
+    r.eggProgress = a.eggProgress;
+    r.dead = a.dead;
+    r.survived = a.survived;
+    r.isSpectating = a.isSpectating;
+    r.diving = a.diving;
+    r.burrowed = a.burrowed;
   }
 
   _loop(ts) {
@@ -982,7 +1317,6 @@ class BoilApp {
     this._lastFrameTs = ts;
     const sec = ts / 1000;
 
-    // FPS tracker
     this._fpsAccum += dt;
     this._fpsFrames++;
     if (this._fpsAccum >= 0.5) {
@@ -991,13 +1325,11 @@ class BoilApp {
       this._fpsFrames = 0;
     }
 
-    // Lobby live mic bar update
     if (this.screen === 'lobby') {
       const pct = Math.min(100, Math.round(this.voice.lastLevel * 100));
       $('mic-bar-fill').style.width = `${pct}%`;
     }
 
-    // Fade director banner / captions
     if (this._bannerTimer > 0) {
       this._bannerTimer -= dt;
       if (this._bannerTimer <= 0) $('director-banner').classList.add('hidden');
@@ -1007,112 +1339,140 @@ class BoilApp {
       if (this._captionTimer <= 0) $('captions-box').classList.add('hidden');
     }
 
-    // Render sound radar pips
-    if (this._radarEntries.length > 0) {
-      const radarEl = $('sound-radar');
-      let html = '';
-      for (let i = this._radarEntries.length - 1; i >= 0; i--) {
-        const p = this._radarEntries[i];
-        p.life -= dt;
-        if (p.life <= 0) this._radarEntries.splice(i, 1);
-        else {
-          const rx = Math.sin(p.angle) * 96;
-          const ry = -Math.cos(p.angle) * 96;
-          html += `<span class="radar-pip" style="transform:translate(${rx}px,${ry}px);background:${p.color};opacity:${p.life / 1.5}"></span>`;
-        }
-      }
-      radarEl.innerHTML = html;
-    }
-
     if (this.screen === 'menu') {
       this.swarm.step(dt, sec, this.layout, { resolveObstacles: false });
       this.beach.update(sec, dt, -540, [false, false, false]);
       this.swarmRenderer.syncFromSwarm(this.swarm, sec, this.layout, -1);
-      this.sceneMgr.updateMenuCamera(sec, this.layout);
+      this.sceneMgr.updateMenuCamera(sec, this.layout, dt);
+      const wave = getWaveState(sec, 0);
+      this.vfx.updateAmbient(sec, dt, this.sceneMgr.camPos, wave);
+      this.vfx.update(dt);
       this.sound.update(sec, dt, { zone: 'dry_sand', distToShore: 320 });
     } else if (this.screen === 'lobby') {
       this.beach.update(sec, dt, -540, [true, false, false]);
       this.swarmRenderer.updateLobbyEggs(sec);
-      this.sceneMgr.updateLobbyCamera(sec, this.layout.nests[1], this.layout);
+      this.sceneMgr.updateLobbyCamera(sec, this.layout.nests[1], this.layout, dt);
       this.sound.update(sec, dt, { zone: 'nest', distToShore: 550 });
     } else if (this.screen === 'playing' && this.myActor) {
-      // Sample & send input at 30 Hz
+      // Smooth continuous renderTime (ZERO 30 Hz freeze/stutter across animations & waves!)
+      this.renderTime += dt;
+      const tNow = this.renderTime;
+
+      // Sample & send input at rock-steady 30 Hz (drift-free accumulator!)
       const inp = this.input.sample(dt);
       this._inputSendTimer += dt;
       if (this._inputSendTimer >= 1 / 30) {
-        this._inputSendTimer = 0;
+        this._inputSendTimer -= 1 / 30;
+        if (this._inputSendTimer > 0.1) this._inputSendTimer = 0;
         this.socket.emit('player_input', inp);
       }
 
+      this._stepClientPrediction(dt);
+      const visActor = this._renderActor || this.myActor;
+
       // Advance local swarm smoothly between rolling-slice reconciliations
-      this.swarm.step(dt, this.matchTime, this.layout, { resolveObstacles: false });
-      this.beach.update(this.matchTime, dt, this.sunlineZ, this.activeLanterns);
+      this.swarm.step(dt, tNow, this.layout, { resolveObstacles: true });
+      this.beach.update(tNow, dt, this.sunlineZ, this.activeLanterns);
       this.sceneMgr.setFogBoost(this.fogActive, dt);
 
-      // Stamp player flipper tracks in sand!
+      // Stamp player flipper tracks & tactile sand-spray kicks!
       this._trackTimer += dt;
-      if (
-        this.myActor.role === ROLES.TURTLE &&
-        (this.myActor.state === TURTLE_STATE.CRAWL || this.myActor.state === TURTLE_STATE.SPRINT) &&
-        this._trackTimer > 0.14
-      ) {
+      this._kickTimer += dt;
+      const turtleMoving =
+        visActor.role === ROLES.TURTLE &&
+        (visActor.state === TURTLE_STATE.CRAWL ||
+          visActor.state === TURTLE_STATE.SPRINT ||
+          visActor.state === TURTLE_STATE.CLIMB);
+      const turtleSwimming =
+        visActor.role === ROLES.TURTLE && visActor.state === TURTLE_STATE.SWIM;
+
+      if (turtleMoving && this._trackTimer > 0.13) {
         this._trackTimer = 0;
-        this.beach.stampTurtleTrack(this.myActor.x, this.myActor.z, this.myActor.yaw, this.myActor.state === TURTLE_STATE.SPRINT);
+        this.beach.stampTurtleTrack(visActor.x, visActor.z, visActor.yaw, visActor.state === TURTLE_STATE.SPRINT);
+      }
+      if ((turtleMoving || turtleSwimming) && this._kickTimer > (visActor.state === TURTLE_STATE.SPRINT ? 0.12 : 0.28)) {
+        this._kickTimer = 0;
+        this.vfx.spawnFlipperKick(
+          visActor.x,
+          visActor.y,
+          visActor.z,
+          visActor.yaw,
+          visActor.state === TURTLE_STATE.SPRINT,
+          turtleSwimming
+        );
       }
 
-      this.swarmRenderer.syncFromSwarm(this.swarm, this.matchTime, this.layout, this.myTurtleId);
-      this.swarmRenderer.updateHeroTurtle(this.myActor, this.matchTime);
-      this.eggSeq.update(this.myActor, this.myActor.eggProgress || 0, this.matchTime);
+      // Stamp rolling nearby swarm flipper trails so the whole boil carves real paths down the dunes!
+      this._swarmTrackTimer += dt;
+      if (this._swarmTrackTimer > 0.16) {
+        this._swarmTrackTimer = 0;
+        this.beach.stampSwarmTracks(this.swarm, visActor.x, visActor.z, 12);
+      }
+
+      this.swarmRenderer.syncFromSwarm(this.swarm, tNow, this.layout, this.myTurtleId);
+      this.swarmRenderer.updateHeroTurtle(visActor, tNow, this.layout);
+      this.eggSeq.update(visActor, visActor.eggProgress || 0, tNow);
 
       const allPreds = [...this.remotePredators, ...this.aiPreds];
-      this.predatorModels.sync(allPreds, this.matchTime, this.layout, this.myId);
-      this.predatorModels.updateSeaLion(this.seaLion, this.matchTime);
+      this.predatorModels.sync(allPreds, tNow, this.layout, this.myId);
+      this.predatorModels.updateSeaLion(this.seaLion, tNow);
+
+      const wave = getWaveState(tNow, visActor.x);
+      this.vfx.updateAmbient(tNow, dt, visActor, wave);
       this.vfx.update(dt);
 
-      const specTarget = this.friends[0] || allPreds[0] || this.myActor;
+      const specTarget = this.friends[0] || allPreds[0] || visActor;
       this.sceneMgr.updateGameplayCamera({
         dt,
-        time: this.matchTime,
-        actor: this.myActor,
+        time: tNow,
+        actor: visActor,
         yaw: this.input.yaw,
         pitch: this.input.pitch,
         layout: this.layout,
-        eggMode: this.myActor.role === ROLES.TURTLE && this.myActor.state === TURTLE_STATE.EGG,
-        spectating: this.myActor.isSpectating,
+        eggMode: visActor.role === ROLES.TURTLE && visActor.state === TURTLE_STATE.EGG,
+        spectating: visActor.isSpectating,
         spectatorTarget: specTarget,
       });
 
-      // Continuous 6-zone audio + dynamic surf ducking!
-      const wave = getWaveState(this.matchTime, this.myActor.x);
-      let zone = getSurfaceType(this.myActor.x, this.myActor.z, this.matchTime, this.layout);
-      if (this.myActor.role === ROLES.TURTLE && this.myActor.state === TURTLE_STATE.EGG) zone = 'egg';
-      else if (this.myActor.state === TURTLE_STATE.DIVE || this.myActor.role === ROLES.SHARK) zone = 'underwater';
-      else if (this.myActor.role === ROLES.SEAGULL || this.myActor.state === TURTLE_STATE.CARRIED) zone = 'airborne';
-      const distShore = Math.max(0, wave.swashZ - this.myActor.z);
-      this.sound.update(this.matchTime, dt, {
+      this._updateSoundRadar(dt);
+
+      // Continuous 6-zone 3D audio + dynamic surf ducking!
+      this.sound.setListenerPose(visActor.x, visActor.z, this.input.yaw);
+      let zone = getSurfaceType(visActor.x, visActor.z, tNow, this.layout);
+      if (visActor.role === ROLES.TURTLE && visActor.state === TURTLE_STATE.EGG) zone = 'egg';
+      else if (visActor.state === TURTLE_STATE.DIVE || visActor.role === ROLES.SHARK) zone = 'underwater';
+      else if (visActor.role === ROLES.SEAGULL || visActor.state === TURTLE_STATE.CARRIED) zone = 'airborne';
+      const distShore = Math.max(0, wave.swashZ - visActor.z);
+      const actuallyMoving =
+        Math.hypot(visActor.vx || 0, visActor.vz || 0) > 2.5 &&
+        visActor.state !== TURTLE_STATE.TUCK &&
+        visActor.state !== TURTLE_STATE.FLIPPED &&
+        !visActor.burrowed;
+
+      this.sound.update(tNow, dt, {
         zone,
         distToShore: distShore,
         voiceSpeaking: this.voice.anyRemoteSpeaking,
-        moving: Math.hypot(inp.moveX, inp.moveZ) > 0.1,
+        moving: actuallyMoving,
+        sprinting: visActor.state === TURTLE_STATE.SPRINT,
+        x: visActor.x,
       });
 
-      // Spatial proximity voice update
       const remoteMap = new Map();
       for (const f of this.friends) remoteMap.set(f.id, f);
       for (const p of this.remotePredators) remoteMap.set(p.id, p);
-      this.voice.updateSpatial({ ...this.myActor, yaw: this.input.yaw }, remoteMap);
+      this.voice.updateSpatial({ ...visActor, yaw: this.input.yaw }, remoteMap, true);
 
-      // F3 Debug Telemetry HUD
       if (this.debugOpen) {
         $('debug-hud').textContent =
           `FPS: ${this.fps} | Ping: ${this.pingMs} ms | Role: ${this.myRole}\n` +
-          `Pos: (${this.myActor.x.toFixed(1)}, ${this.myActor.y.toFixed(1)}, ${this.myActor.z.toFixed(1)})\n` +
+          `Pos: (${visActor.x.toFixed(1)}, ${visActor.y.toFixed(1)}, ${visActor.z.toFixed(1)}) Vel: ${Math.hypot(visActor.vx || 0, visActor.vz || 0).toFixed(1)}\n` +
           `Zone: ${zone} | SwashZ: ${wave.swashZ.toFixed(0)} | SunZ: ${this.sunlineZ}\n` +
           `Swarm: ${this.swarm.count} instanced | Mic SNR: ${this.voice.lastSnrDb.toFixed(1)} dB`;
       }
     }
 
-    this.sceneMgr.render();
+    this.sceneMgr.render(sec);
     requestAnimationFrame((next) => this._loop(next));
   }
 }

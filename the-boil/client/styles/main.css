@@ -757,17 +757,54 @@ select:focus {
 
 .context-prompt {
   position: absolute;
-  bottom: 26%;
+  top: 6.4rem;
   left: 50%;
   transform: translateX(-50%);
-  background: rgba(7, 17, 26, 0.88);
+  background: rgba(7, 17, 26, 0.86);
   border: 1px solid var(--amber);
   color: var(--ink-sand);
-  padding: 0.52rem 1.05rem;
+  padding: 0.45rem 0.95rem;
   border-radius: var(--radius-sm);
   font-family: var(--font-mono);
-  font-size: 0.76rem;
+  font-size: 0.72rem;
   letter-spacing: 0.08em;
+  text-align: center;
+  max-width: min(92vw, 540px);
+  backdrop-filter: blur(8px);
+}
+
+.hud-journey-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+.journey-lbl {
+  font-size: 0.56rem;
+  letter-spacing: 0.1em;
+  color: var(--ink-muted);
+}
+.journey-track {
+  display: inline-block;
+  width: 66px;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(244, 237, 225, 0.16);
+  overflow: hidden;
+  vertical-align: middle;
+}
+.journey-fill {
+  display: block;
+  height: 100%;
+  width: 0%;
+  background: linear-gradient(90deg, var(--amber), var(--teal));
+  transition: width 0.15s linear;
+}
+
+.env-overlay.dehydrated {
+  box-shadow: inset 0 0 110px rgba(220, 120, 42, 0.35);
+}
+.env-overlay.burrowed {
+  box-shadow: inset 0 0 140px rgba(24, 18, 12, 0.75);
 }
 
 .sound-radar {
@@ -875,6 +912,12 @@ select:focus {
 .meter-fill.teal {
   background: var(--teal);
 }
+.meter-fill.sky {
+  background: #6cc5e8;
+}
+.meter-fill.exhausted {
+  background: var(--coral);
+}
 .belly-pips {
   display: flex;
   gap: 0.35rem;
@@ -917,19 +960,33 @@ kbd {
   position: absolute;
   bottom: max(1rem, env(safe-area-inset-bottom));
   right: max(1rem, env(safe-area-inset-right));
-  background: var(--slate-panel);
+  background: rgba(7, 17, 26, 0.68);
   border: 1px solid var(--hairline);
   border-radius: var(--radius-sm);
-  padding: 0.46rem 0.72rem;
+  padding: 0.40rem 0.70rem;
   font-family: var(--font-mono);
-  font-size: 0.64rem;
+  font-size: 0.60rem;
   color: var(--ink-muted);
   backdrop-filter: blur(8px);
+  max-width: min(44vw, 520px);
+  text-align: right;
+  opacity: 0.85;
+  transition: opacity 0.2s ease, transform 0.2s ease;
+}
+.hud-controls-legend.collapsed {
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(6px);
+}
+@media (max-width: 1180px) {
+  .hud-controls-legend {
+    display: none;
+  }
 }
 
 .spectator-bar {
   position: absolute;
-  bottom: max(1rem, env(safe-area-inset-bottom));
+  top: 3.85rem;
   left: 50%;
   transform: translateX(-50%);
   display: flex;
@@ -1043,6 +1100,17 @@ kbd {
   border-radius: var(--radius-sm);
   padding: 0.9rem;
   background: rgba(244, 237, 225, 0.05);
+  animation: awardReveal 0.42s ease backwards;
+}
+@keyframes awardReveal {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
 }
 .award-card .award-title {
   font-family: var(--font-serif);
@@ -1099,15 +1167,42 @@ input[type='range'] {
   padding: 0.85rem 1.15rem;
 }
 
+.screen-lobby,
+.modal-panel,
+.player-list,
+.screen-menu {
+  touch-action: pan-y;
+  -webkit-overflow-scrolling: touch;
+}
+.screen-lobby {
+  align-items: flex-start;
+}
+.lobby-shell {
+  margin: auto;
+}
+.screen-menu {
+  overflow-y: auto;
+}
+
 @media (max-width: 900px), (max-height: 460px) {
   .hud-controls-legend {
     display: none;
   }
-  .hud-bottom-left {
+  .hud-journey-wrap {
     display: none;
   }
-  .touch-controls {
-    display: block !important;
+  /* Keep vital Stamina / Hydration / Belly / Chirps visible on mobile in compact top-left strip! */
+  .hud-bottom-left {
+    top: 3.6rem;
+    bottom: auto;
+    left: max(0.65rem, env(safe-area-inset-left));
+    padding: 0.4rem 0.55rem;
+    gap: 0.45rem;
+    transform: scale(0.88);
+    transform-origin: top left;
+  }
+  .chirp-hints {
+    display: none;
   }
   .screen-menu {
     padding: 1.2rem;

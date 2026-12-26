@@ -3,3 +3,5 @@ dist/
 certs/
 *.zip
 .DS_Store
+playwright-report/
+test-results/

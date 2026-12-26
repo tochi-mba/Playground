@@ -188,6 +188,7 @@ export class RoomManager {
       room.sim.handlePlayerLeave(socket.id);
     }
     if (player && player.disconnectTimer) clearTimeout(player.disconnectTimer);
+    if (player) this.sessionToRoom.delete(player.sessionToken);
     room.players.delete(socket.id);
 
     if (room.players.size === 0) {
@@ -222,6 +223,7 @@ export class RoomManager {
       }
       room.players.delete(socket.id);
       this.socketToRoom.delete(socket.id);
+      this.sessionToRoom.delete(player.sessionToken);
       if (room.players.size === 0) {
         this._destroyRoom(room);
       } else {
@@ -296,12 +298,13 @@ export class RoomManager {
     // Desired predator count (~3:1 Turtle:Predator ratio, minimum 1)
     const predCount = Math.max(1, Math.min(list.length - 1, Math.round(list.length / 3.5)));
 
-    // Sort predator candidates by karma weight descending + mild randomness
+    // Sort predator candidates deterministically with precomputed tie-breakers
+    const tie = new Map(list.map((p) => [p.id, Math.random() * 0.4]));
     const candidates = [...wantedPred, ...flex, ...wantedTurtle].sort((a, b) => {
       const aPref = PREDATOR_ROLES.includes(a.preferredRole) ? 2 : a.preferredRole === ROLES.RANDOM ? 1 : 0;
       const bPref = PREDATOR_ROLES.includes(b.preferredRole) ? 2 : b.preferredRole === ROLES.RANDOM ? 1 : 0;
       if (aPref !== bPref) return bPref - aPref;
-      return (b.predatorKarma + Math.random() * 0.4) - (a.predatorKarma + Math.random() * 0.4);
+      return (b.predatorKarma + tie.get(b.id)) - (a.predatorKarma + tie.get(a.id));
     });
 
     const chosenPreds = new Set(candidates.slice(0, predCount).map((p) => p.id));

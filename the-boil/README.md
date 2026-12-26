@@ -7,7 +7,7 @@ A 3D LAN multiplayer sea-turtle hatchling survival game with proximity voice cha
 ## Quick Start
 
 ```bash
-cd /home/antigravity/the-boil
+cd the-boil
 npm install
 npm run build
 npm start
@@ -15,7 +15,7 @@ npm start
 
 When the server starts, it prints two URLs on your local Wi-Fi:
 - **HTTP (`:3000`)** — instant play on PCs, laptops, and fallback HTTP phone Couch Mode.
-- **HTTPS (`:3443`)** — automatically generated self-signed local certificate (`certs/`) covering `localhost` and your LAN IPv4 so **iPhones and Android phones unlock Microphone & Gyroscope access**.
+- **HTTPS (`:3443`)** — automatically generated pure-Node self-signed local certificate (`certs/`, zero external `openssl` install needed) covering `localhost` and your LAN IPv4 so **iPhones and Android phones unlock Microphone & Gyroscope access**.
 
 ---
 
@@ -69,10 +69,24 @@ When the server starts, it prints two URLs on your local Wi-Fi:
 
 ---
 
-## Automated Tests
+## Automated Tests & Asset Pipeline
+
+THE BOIL uses a **3-layer game testing pyramid** (also run automatically on PRs via GitHub Actions):
 
 ```bash
-npm test
+npm test              # Layer 1 (Unit) + Layer 2 (Multiplayer Socket.IO Integration)
+npm run test:sim      # Legacy simulation sanity benchmark
+npm run test:e2e      # Layer 3 (Real-browser Playwright WebGL2, Biomechanics & Mobile HUD E2E)
 ```
 
-Runs `server/test-sim.js` checking terrain determinism, wave clock sync, 1,500-turtle swarm performance (`< 15 ms/tick`), phototaxis lantern pull, anti-ESP snapshot integrity, Belly Satiation lockout, mid-carry disconnect safety, awards computation, and an end-to-end 2-client Socket.IO lobby & match flow.
+1. **Layer 1 — Deterministic Physics, AI & Asset Integrity (`tests/unit/`):** Verifies heightfield slope/determinism, wave physics, 1,500-turtle swarm performance (`< 15 ms/tick`), phototaxis, biomechanics, carry struggle, Tuck deflection, Belly Satiation, Anti-ESP, pure-Node X.509 cert generation, input deadzones, voice falloff, and every sculpted Blender `.glb` + PBR `.png` header.
+2. **Layer 2 — Authoritative Multiplayer Integration (`tests/integration/`):** Spins up an ephemeral HTTP + Socket.IO server and tests real multi-client rooms, reconnect grace, Anti-ESP snapshot/event redaction, and cross-mic bleed suppression.
+3. **Layer 3 — Real Browser WebGL2 E2E (`tests/e2e/`):** Boots Chrome with WebGL2, validates zero shader/network/runtime errors across all 3 biomes, cracks the egg, crawls forward, checks HUD non-overlap across desktop & mobile viewports, plays Laughing Gull predator, and executes a 2-client Desktop Host + Mobile QR join flow.
+
+### Regenerating 3D Models & PBR Textures (Optional)
+All 13 sculpted `.glb` models (`client/public/models/`) and 18 seamless PBR textures (`client/public/textures/`) are pre-exported and ready to play. To regenerate them locally with Blender 5.3+:
+
+```bash
+npm run assets:textures
+npm run assets:models
+```

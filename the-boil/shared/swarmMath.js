@@ -1,13 +1,25 @@
 import { WORLD, TURTLE_STATE, BALANCE } from './constants.js';
-import { createRng, clamp, getBeachHeight, getWaveState, resolveObstacleCollision } from './terrain.js';
+import {
+  createRng,
+  clamp,
+  getBeachHeight,
+  getBeachNormal,
+  getWaterHeight,
+  getWaveState,
+  resolveObstacleCollision,
+} from './terrain.js';
 
 const GRID_CELL = 10.0; // spatial hash cell size (~5–10 turtle widths for sparse crowd queries)
 const GRID_W = Math.ceil((WORLD.MAX_X - WORLD.MIN_X) / GRID_CELL) + 2;
 const GRID_H = Math.ceil((WORLD.MAX_Z - WORLD.MIN_Z) / GRID_CELL) + 2;
 
+const CELL_DX = new Int8Array([-1, 0, 1, -1, 0, 1, -1, 0, 1]);
+const CELL_DZ = new Int8Array([-1, -1, -1, 0, 0, 0, 1, 1, 1]);
+
 /**
  * Flat typed-array swarm engine for up to 1,500+ animated sea turtles.
- * Zero per-tick object allocation — runs smoothly on Node host & mobile/laptop clients.
+ * Includes velocity-integrated flipper-stroke crawl cadence, unbiased flock alignment/separation,
+ * beach-slope modulation, and surface-buoyant ocean swimming — zero per-tick allocations.
  */
 export class SwarmEngine {
   constructor(maxCount = 1500) {
@@ -18,6 +30,8 @@ export class SwarmEngine {
     this.x = new Float32Array(maxCount);
     this.y = new Float32Array(maxCount);
     this.z = new Float32Array(maxCount);
+    this.vx = new Float32Array(maxCount);
+    this.vz = new Float32Array(maxCount);
     this.yaw = new Float32Array(maxCount);
     this.speed = new Float32Array(maxCount);
     this.phase = new Float32Array(maxCount);
@@ -26,11 +40,12 @@ export class SwarmEngine {
     this.panicVx = new Float32Array(maxCount);
     this.panicVz = new Float32Array(maxCount);
     this.wetness = new Float32Array(maxCount);
+    this.slopeMod = new Float32Array(maxCount);
 
     this.state = new Uint8Array(maxCount);
     this.tint = new Uint8Array(maxCount);        // 0..255 melanin variation (shared with humans!)
     this.isHuman = new Uint8Array(maxCount);     // SERVER-ONLY flag! Never serialized in swarm packets
-    this.quirk = new Uint8Array(maxCount);       // 8–10% decoy imperfect AI turtles
+    this.quirk = new Uint8Array(maxCount);       // 12% decoy imperfect AI turtles (1=sprint, 2=zigzag, 3=veer)
     this.nestIdx = new Uint8Array(maxCount);
     this.aliveMask = new Uint8Array(Math.ceil(maxCount / 8));
 
@@ -39,6 +54,8 @@ export class SwarmEngine {
     this.gridNext = new Int32Array(maxCount);
 
     this._tmpPos = { x: 0, z: 0 };
+    this._tmpNorm = { x: 0, y: 1, z: 0 };
+    this._tmpWave = { phase: 0, cycle01: 0, swashZ: 210, flowVelZ: 0, breakCrestZ: 300, breakerHeight: 0, intensity: 0, isSurging: false, isBackwash: false };
     this._tickCount = 0;
   }
 
@@ -61,21 +78,24 @@ export class SwarmEngine {
 
       this.x[i] = px;
       this.z[i] = pz;
-      this.y[i] = getBeachHeight(px, pz, layout) + 0.5;
-      this.yaw[i] = (rng() - 0.5) * 0.55; // mostly facing +Z seaward
-      this.speed[i] = BALANCE.TURTLE_CRAWL_SPEED * (0.86 + rng() * 0.28);
+      this.y[i] = getBeachHeight(px, pz, layout) + 0.35;
+      this.vx[i] = 0;
+      this.vz[i] = 0;
+      this.yaw[i] = (rng() - 0.5) * 0.65; // mostly facing +Z seaward
+      this.speed[i] = BALANCE.TURTLE_CRAWL_SPEED * (0.84 + rng() * 0.30);
       this.phase[i] = rng() * Math.PI * 2;
-      this.timer[i] = 1.5 + rng() * 4.5;
+      this.timer[i] = 1.2 + rng() * 4.2;
       this.stackY[i] = 0;
       this.panicVx[i] = 0;
       this.panicVz[i] = 0;
       this.wetness[i] = 0.85 + rng() * 0.15;
+      this.slopeMod[i] = 1.0;
 
       this.state[i] = i % 5 === 0 ? TURTLE_STATE.PAUSE : TURTLE_STATE.CRAWL;
       this.tint[i] = Math.floor(rng() * 255);
       this.isHuman[i] = humanSet.has(i) ? 1 : 0;
-      // 10% decoy imperfect AI (brief micro-sprints, pauses, erratic zigzags)
-      this.quirk[i] = rng() < 0.10 ? 1 + Math.floor(rng() * 3) : 0;
+      // 12% decoy imperfect AI (1=micro-sprint, 2=cautious zigzag, 3=stumble veer)
+      this.quirk[i] = rng() < 0.12 ? 1 + Math.floor(rng() * 3) : 0;
       this.nestIdx[i] = nIdx;
 
       this.aliveMask[i >> 3] |= 1 << (i & 7);
@@ -91,12 +111,16 @@ export class SwarmEngine {
   markDead(i) {
     if (i < 0 || i >= this.count) return;
     this.state[i] = TURTLE_STATE.DEAD;
+    this.vx[i] = 0;
+    this.vz[i] = 0;
     this.aliveMask[i >> 3] &= ~(1 << (i & 7));
   }
 
   markEscaped(i) {
     if (i < 0 || i >= this.count) return;
     this.state[i] = TURTLE_STATE.ESCAPED;
+    this.vx[i] = 0;
+    this.vz[i] = 0;
     this.aliveMask[i >> 3] &= ~(1 << (i & 7));
   }
 
@@ -114,8 +138,10 @@ export class SwarmEngine {
         const r = Math.sqrt(rng()) * nest.radius * 0.7;
         this.x[i] = nest.x + Math.cos(a) * r;
         this.z[i] = nest.z + Math.sin(a) * r;
-        this.y[i] = getBeachHeight(this.x[i], this.z[i], layout) + 0.5;
-        this.yaw[i] = (rng() - 0.5) * 0.4;
+        this.y[i] = getBeachHeight(this.x[i], this.z[i], layout) + 0.35;
+        this.vx[i] = 0;
+        this.vz[i] = 0;
+        this.yaw[i] = (rng() - 0.5) * 0.45;
         this.state[i] = TURTLE_STATE.CRAWL;
         this.timer[i] = 2 + rng() * 3;
         this.wetness[i] = 1.0;
@@ -129,7 +155,7 @@ export class SwarmEngine {
   }
 
   /**
-   * Build 2D spatial hash grid for O(N) separation + scatter queries.
+   * Build 2D spatial hash grid for O(N) separation + alignment queries.
    */
   _rebuildGrid() {
     this.gridHead.fill(-1);
@@ -170,14 +196,14 @@ export class SwarmEngine {
 
   /**
    * Advance all AI turtles one fixed simulation step.
-   * Human-owned slots are skipped (server/client drives them via Player input) while still
-   * populating the spatial hash grid so AI turtles seamlessly brush around humans!
+   * Returns count of AI turtles that newly reached extraction on this tick.
    */
   step(dt, matchTime, layout, options = {}) {
     this._tickCount++;
     const resolveObstacles = options.resolveObstacles !== false;
     const activeLanterns = layout.lanterns ? layout.lanterns.filter((l) => l.active) : [];
     const invCell = 1 / GRID_CELL;
+    let newlyEscaped = 0;
 
     this._rebuildGrid();
 
@@ -192,34 +218,48 @@ export class SwarmEngine {
       let timer = this.timer[i] - dt;
       let curState = s;
 
-      // Wave state along shoreline
-      const wave = getWaveState(matchTime, px);
-      const inSwash = pz >= wave.swashZ - 8;
-      const inSurf = pz >= wave.swashZ + 32;
+      // Wave state along shoreline (fast skip on upper dry dunes z < 85 — zero allocations!)
+      let inSwash = false;
+      let inSurf = false;
+      let wave = null;
+      if (pz >= 85) {
+        wave = getWaveState(matchTime, px, this._tmpWave);
+        inSwash = pz >= wave.swashZ - 8;
+        inSurf = pz >= wave.swashZ + 30;
+      }
 
-      // Wetness drains over 18s on dry sand, snaps to 1.0 in swash
+      // Wetness drains over ~22s on dry sand, snaps to 1.0 in swash
       if (inSwash) {
         this.wetness[i] = Math.min(1, this.wetness[i] + dt * 3.5);
       } else {
-        this.wetness[i] = Math.max(0.08, this.wetness[i] - dt * 0.045);
+        this.wetness[i] = Math.max(0.08, this.wetness[i] - dt * 0.042);
       }
 
       // Flipped recovery for AI
       if (curState === TURTLE_STATE.FLIPPED) {
-        this.phase[i] += dt * 9.0;
+        this.phase[i] += dt * 10.5;
+        this.vx[i] *= Math.max(0, 1 - dt * 7);
+        this.vz[i] *= Math.max(0, 1 - dt * 7);
         if (timer <= 0) {
           curState = TURTLE_STATE.CRAWL;
           timer = 2.0 + ((i * 37) % 10) * 0.3;
         }
         this.timer[i] = timer;
         this.state[i] = curState;
-        this.y[i] = getBeachHeight(px, pz, layout) + 0.5;
+        this.y[i] = getBeachHeight(px, pz, layout) + 0.35;
         continue;
       }
 
-      // Phototaxis steering vector: default seaward (+Z) moonlight horizon!
-      let goalX = Math.sin(i * 1.17 + matchTime * 0.15) * 0.18;
+      // Phototaxis steering vector: default seaward (+Z) moonlight horizon + individual organic drift
+      let goalX = Math.sin(i * 1.17 + matchTime * 0.16) * 0.22;
       let goalZ = 1.0;
+
+      // Implement quirks 2 (zigzag) & 3 (occasional stumble veer)
+      if (this.quirk[i] === 2) {
+        goalX += Math.sin(matchTime * 1.7 + i) * 0.35;
+      } else if (this.quirk[i] === 3 && ((i + (matchTime | 0)) % 11 === 0)) {
+        goalX += ((i % 2 === 0) ? 0.45 : -0.45);
+      }
 
       // Artificial beach-light disorientation (real hatchling biology!)
       if (!inSurf && activeLanterns.length > 0) {
@@ -230,8 +270,7 @@ export class SwarmEngine {
           const ld2 = lx * lx + lz * lz;
           if (ld2 < L.radius * L.radius && ld2 > 16) {
             const ld = Math.sqrt(ld2);
-            const pull = (1 - ld / L.radius) * 2.15;
-            // Only ~75% of AI get fooled (deterministic per turtle ID) so it looks organic
+            const pull = (1 - ld / L.radius) * 2.35;
             if (i % 4 !== 0) {
               goalX += (lx / ld) * pull;
               goalZ += (lz / ld) * pull;
@@ -240,42 +279,44 @@ export class SwarmEngine {
         }
       }
 
-      // Soft sibling separation + climb-on-backs stacking inside nest boils
+      // Unbiased sibling separation + soft flock alignment + overlap-only nest climb-over!
       let sepX = 0;
       let sepZ = 0;
-      let neighborCount = 0;
+      let alignX = 0;
+      let alignZ = 0;
+      let overlapCount = 0;
       const gx = clamp(((px - WORLD.MIN_X) * invCell) | 0, 1, GRID_W - 2);
       const gz = clamp(((pz - WORLD.MIN_Z) * invCell) | 0, 1, GRID_H - 2);
-      // Sample only 3 cells / cap 6 neighbors for blazing O(N) performance
+      const startCell = (i + this._tickCount) % 9;
       let checked = 0;
-      for (let dzCell = -1; dzCell <= 1 && checked < 6; dzCell++) {
-        const row = (gz + dzCell) * GRID_W;
-        for (let dxCell = -1; dxCell <= 1 && checked < 6; dxCell++) {
-          let other = this.gridHead[row + gx + dxCell];
-          while (other !== -1 && checked < 6) {
-            if (other !== i) {
-              const ox = px - this.x[other];
-              const oz = pz - this.z[other];
-              const d2 = ox * ox + oz * oz;
-              if (d2 < 20 && d2 > 0.01) {
-                const d = Math.sqrt(d2);
-                const push = (4.47 - d) * 0.28;
-                sepX += (ox / d) * push;
-                sepZ += (oz / d) * push;
-                neighborCount++;
-              }
-              checked++;
+      for (let c = 0; c < 9 && checked < 6; c++) {
+        const ci = (startCell + c) % 9;
+        let other = this.gridHead[(gz + CELL_DZ[ci]) * GRID_W + (gx + CELL_DX[ci])];
+        while (other !== -1 && checked < 6) {
+          if (other !== i) {
+            const ox = px - this.x[other];
+            const oz = pz - this.z[other];
+            const d2 = ox * ox + oz * oz;
+            if (d2 < 24 && d2 > 0.01) {
+              const d = Math.sqrt(d2);
+              const push = (4.9 - d) * 0.28;
+              sepX += (ox / d) * push;
+              sepZ += (oz / d) * push;
+              alignX += this.vx[other] * 0.008;
+              alignZ += this.vz[other] * 0.008;
+              if (d < 2.65) overlapCount++;
             }
-            other = this.gridNext[other];
+            checked++;
           }
+          other = this.gridNext[other];
         }
       }
 
-      // Subtle biological climb-over stacking near crowded nest mouths
-      const targetStack = pz < -290 ? Math.min(2.2, neighborCount * 0.38) : Math.min(0.6, neighborCount * 0.14);
-      this.stackY[i] += (targetStack - this.stackY[i]) * Math.min(1, dt * 4);
+      // Only stack vertically when shells genuinely overlap in dense boils!
+      const targetStack = pz < -270 ? Math.min(1.6, overlapCount * 0.42) : Math.min(0.45, overlapCount * 0.22);
+      this.stackY[i] += (targetStack - this.stackY[i]) * Math.min(1, dt * 4.5);
 
-      // Burst-and-pause biological rhythm (makes swarm look genuinely alive!)
+      // Burst-and-pause biological rhythm (organic hatchling rest & push cycles)
       if (curState === TURTLE_STATE.PANIC) {
         if (timer <= 0) {
           curState = TURTLE_STATE.CRAWL;
@@ -286,52 +327,79 @@ export class SwarmEngine {
       } else if (timer <= 0) {
         if (curState === TURTLE_STATE.PAUSE) {
           curState = this.quirk[i] === 1 ? TURTLE_STATE.SPRINT : TURTLE_STATE.CRAWL;
-          timer = 3.0 + ((i * 29 + this._tickCount) % 10) * 0.35;
+          timer = 2.6 + ((i * 29 + this._tickCount) % 10) * 0.36;
         } else {
           curState = TURTLE_STATE.PAUSE;
-          timer = 0.8 + ((i * 13) % 10) * 0.16;
+          timer = 0.75 + ((i * 13) % 10) * 0.18;
         }
       }
 
-      // Compute desired direction & speed
-      const dirLen = Math.hypot(goalX + sepX, goalZ + sepZ) || 1;
-      let tx = (goalX + sepX) / dirLen;
-      let tz = (goalZ + sepZ) / dirLen;
+      // Update steering ONLY when not paused (eliminates paused turtles spinning in place!)
+      if (curState !== TURTLE_STATE.PAUSE) {
+        const dirLen = Math.hypot(goalX + sepX + alignX, goalZ + sepZ + alignZ) || 1;
+        let tx = (goalX + sepX + alignX) / dirLen;
+        let tz = (goalZ + sepZ + alignZ) / dirLen;
 
-      if (curState === TURTLE_STATE.PANIC) {
-        tx = tx * 0.4 + this.panicVx[i] * 0.04;
-        tz = tz * 0.4 + this.panicVz[i] * 0.04;
-        this.panicVx[i] *= Math.pow(0.18, dt);
-        this.panicVz[i] *= Math.pow(0.18, dt);
+        if (curState === TURTLE_STATE.PANIC) {
+          tx = tx * 0.4 + this.panicVx[i] * 0.04;
+          tz = tz * 0.4 + this.panicVz[i] * 0.04;
+          this.panicVx[i] *= Math.pow(0.18, dt);
+          this.panicVz[i] *= Math.pow(0.18, dt);
+        }
+
+        const desiredYaw = Math.atan2(tx, tz);
+        let dy = desiredYaw - yaw;
+        while (dy > Math.PI) dy -= Math.PI * 2;
+        while (dy < -Math.PI) dy += Math.PI * 2;
+        yaw += clamp(dy, -BALANCE.TURTLE_TURN_RATE * dt, BALANCE.TURTLE_TURN_RATE * dt);
       }
 
-      const desiredYaw = Math.atan2(tx, tz);
-      let dy = desiredYaw - yaw;
-      while (dy > Math.PI) dy -= Math.PI * 2;
-      while (dy < -Math.PI) dy += Math.PI * 2;
-      yaw += clamp(dy, -BALANCE.TURTLE_TURN_RATE * dt, BALANCE.TURTLE_TURN_RATE * dt);
-
-      let moveSpeed = 0;
-      if (curState === TURTLE_STATE.CRAWL) moveSpeed = this.speed[i];
-      else if (curState === TURTLE_STATE.SPRINT) moveSpeed = this.speed[i] * 1.48;
-      else if (curState === TURTLE_STATE.PANIC) moveSpeed = this.speed[i] * 1.65;
-      else if (curState === TURTLE_STATE.SWIM) moveSpeed = this.speed[i] * BALANCE.TURTLE_SURF_MULT;
+      let baseSpeed = 0;
+      if (curState === TURTLE_STATE.CRAWL) baseSpeed = this.speed[i];
+      else if (curState === TURTLE_STATE.SPRINT) baseSpeed = this.speed[i] * BALANCE.TURTLE_SPRINT_MULT;
+      else if (curState === TURTLE_STATE.PANIC) baseSpeed = this.speed[i] * 1.62;
+      else if (curState === TURTLE_STATE.SWIM) baseSpeed = this.speed[i] * BALANCE.TURTLE_SURF_MULT;
 
       if (inSwash && !inSurf && curState !== TURTLE_STATE.PAUSE) {
-        moveSpeed *= BALANCE.TURTLE_WET_MULT;
+        baseSpeed *= BALANCE.TURTLE_WET_MULT;
       }
 
-      px += Math.sin(yaw) * moveSpeed * dt + this.panicVx[i] * dt * 0.5;
-      pz += Math.cos(yaw) * moveSpeed * dt + this.panicVz[i] * dt * 0.5;
+      // Organic flipper power-stroke burst cadence (surge on push -> subtle plastron drag!)
+      let strokeMod = 1.0;
+      if (curState === TURTLE_STATE.SWIM) {
+        strokeMod = 0.80 + 0.34 * Math.max(0, Math.sin(this.phase[i]));
+      } else if (baseSpeed > 0.1) {
+        // Alternating front-flipper strokes pulse twice per full 2π cycle
+        strokeMod = 0.72 + 0.48 * Math.abs(Math.sin(this.phase[i]));
+      }
 
-      // Apply ocean wave surge/backwash impulse (analytical, zero floor tunneling!)
+      // Subtle downhill assist / uphill strain on steeper dunes & footprints (cached every 16 ticks)
+      if (!inSurf && baseSpeed > 0.1 && ((i + this._tickCount) & 15) === 0) {
+        const n = getBeachNormal(px, pz, layout, this._tmpNorm);
+        const grade = -(Math.sin(yaw) * n.x + Math.cos(yaw) * n.z); // >0 = uphill, <0 = downhill
+        this.slopeMod[i] = clamp(1.0 - grade * 0.55, 0.58, 1.25);
+      }
+      const slopeMod = inSurf ? 1.0 : this.slopeMod[i];
+
+      const targetVx = Math.sin(yaw) * baseSpeed * strokeMod * slopeMod + this.panicVx[i] * 0.45;
+      const targetVz = Math.cos(yaw) * baseSpeed * strokeMod * slopeMod + this.panicVz[i] * 0.45;
+      const blendRate = inSurf ? 4.2 : curState === TURTLE_STATE.PAUSE ? 7.8 : 6.4;
+      const alpha = Math.min(1, dt * blendRate);
+      this.vx[i] += (targetVx - this.vx[i]) * alpha;
+      this.vz[i] += (targetVz - this.vz[i]) * alpha;
+
+      px += this.vx[i] * dt;
+      pz += this.vz[i] * dt;
+
+      // Ocean wave surge/backwash impulse & breaking-crest tumble!
       if (inSwash) {
-        const wavePull = inSurf ? wave.flowVelZ * 0.35 : wave.flowVelZ * 0.52;
+        const wavePull = inSurf ? wave.flowVelZ * 0.36 : wave.flowVelZ * 0.50;
         pz += wavePull * dt;
-        // Occasional wave tumble flip in surf edge
-        if (wave.isSurging && Math.abs(pz - wave.swashZ) < 16 && ((i + this._tickCount) % 520 === 0)) {
+        // Real breaking wave tumble right at the shorebreak crest!
+        if (wave.breakerHeight > 6.5 && Math.abs(pz - wave.breakCrestZ) < 16 && ((i * 7 + this._tickCount) % 140 === 0)) {
           curState = TURTLE_STATE.FLIPPED;
-          timer = 2.6 + (i % 4) * 0.5;
+          timer = 2.2 + (i % 4) * 0.4;
+          pz -= 4.5;
         }
       }
 
@@ -353,6 +421,7 @@ export class SwarmEngine {
         this.x[i] = px;
         this.z[i] = pz;
         this.markEscaped(i);
+        newlyEscaped++;
         continue;
       }
 
@@ -361,21 +430,34 @@ export class SwarmEngine {
       this.yaw[i] = yaw;
       this.timer[i] = timer;
       this.state[i] = curState;
-      this.phase[i] += dt * (moveSpeed > 1 ? 0.34 * moveSpeed : 1.1);
-      // Post-physics deterministic floor clamp — guaranteed zero tunneling!
-      this.y[i] = getBeachHeight(px, pz, layout) + 0.5 + this.stackY[i];
+      const curSpd = Math.hypot(this.vx[i], this.vz[i]);
+      this.phase[i] += dt * (curSpd > 1.0 ? 0.56 * curSpd : 1.0);
+
+      // Post-physics deterministic floor clamp + true ocean surface buoyancy!
+      const floorY = getBeachHeight(px, pz, layout) + 0.32 + this.stackY[i];
+      if (inSurf) {
+        const waterY = getWaterHeight(px, pz, matchTime, layout) - 0.55;
+        const targetY = Math.max(floorY, waterY);
+        this.y[i] += (targetY - this.y[i]) * Math.min(1, dt * 8.0);
+      } else {
+        this.y[i] = floorY;
+      }
     }
+
+    return newlyEscaped;
   }
 
   /**
    * Pack one turtle into quantized integers (compact network slice, anti-ESP uniform stream).
+   * Uses yaw * 100 (~0.57 deg resolution) and includes y * 10 for surface swimming & nest stacking.
    */
   packEntry(i, outArray, offset) {
     outArray[offset] = i;
     outArray[offset + 1] = Math.round(this.x[i] * 10);
     outArray[offset + 2] = Math.round(this.z[i] * 10);
-    outArray[offset + 3] = Math.round((((this.yaw[i] % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2)) * 10);
+    outArray[offset + 3] = Math.round((((this.yaw[i] % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2)) * 100);
     outArray[offset + 4] = this.state[i];
     outArray[offset + 5] = Math.round(this.wetness[i] * 100);
+    outArray[offset + 6] = Math.round(this.y[i] * 10);
   }
 }

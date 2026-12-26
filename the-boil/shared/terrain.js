@@ -50,9 +50,9 @@ export function generateBeachLayout(seed = 1337, biomeId = 'florida_moonlight') 
       id: footprints.length,
       x,
       z,
-      rx: 14 + rng() * 10,
+      rx: 15 + rng() * 10,
       rz: 24 + rng() * 14,
-      depth: 7.5 + rng() * 4.5,
+      depth: 6.2 + rng() * 3.6,
       rot: (rng() - 0.5) * 1.4,
     });
   }
@@ -104,11 +104,11 @@ export function generateBeachLayout(seed = 1337, biomeId = 'florida_moonlight') 
     });
   }
 
-  // 3 Beachfront Lantern Posts (upper dune flanks for Phototaxis Disorientation traps)
+  // 3 Beachfront Lantern Posts (upper-mid dune flanks for Phototaxis Disorientation traps)
   const lanterns = [
-    { id: 0, x: -390, z: -425, active: false, radius: 340 },
-    { id: 1, x: 0, z: -445, active: false, radius: 360 },
-    { id: 2, x: 390, z: -425, active: false, radius: 340 },
+    { id: 0, x: -340, z: -340, active: false, radius: 380 },
+    { id: 1, x: 0, z: -365, active: false, radius: 400 },
+    { id: 2, x: 340, z: -340, active: false, radius: 380 },
   ];
 
   // Decorative coastal rocks / lava outcrops (extra rocky in Galápagos biome)
@@ -170,23 +170,38 @@ export function generateBeachLayout(seed = 1337, biomeId = 'florida_moonlight') 
  * Synchronized ocean wave & swash runup line.
  * Shared verbatim by server physics, client water shader, wet sand shader, and Web Audio surf stems!
  */
-export function getWaveState(matchTime, x = 0) {
+export function getWaveState(matchTime, x = 0, out = null) {
   const t = matchTime;
   // ~10.5s primary breaking wave cycle + subtle shoreline curve along X
   const phase = t * 0.598 + Math.sin(x * 0.0042 + t * 0.14) * 0.65;
   const waveSin = Math.sin(phase);
   const waveCos = Math.cos(phase);
   // Asymmetrical real beach swash: fast surge up-beach (-Z), gentler long backwash seaward (+Z)
-  const skewed = Math.pow((waveSin + 1) * 0.5, 1.35) * 2 - 1;
+  const base01 = (waveSin + 1) * 0.5;
+  const skewed01 = Math.pow(base01, 1.35);
   // swashZ = landward edge of water sheet; smaller Z = further up beach
-  const swashZ = lerp(248, 108, (skewed + 1) * 0.5) + Math.sin(x * 0.011 + t * 0.31) * 10;
-  // Velocity along Z: negative = pushing landward (surge), positive = pulling seaward (backwash)
-  const flowVelZ = -waveCos * 38;
+  const swashZ = lerp(248, 108, skewed01) + Math.sin(x * 0.011 + t * 0.31) * 10;
+  // Analytical time derivative of swashZ: negative = rapid surge landward (-Z), positive = seaward backwash (+Z)
+  const dSkewDt = 1.35 * Math.pow(Math.max(0.001, base01), 0.35) * 0.5 * waveCos * 0.598;
+  const flowVelZ = clamp(-140 * dSkewDt, -54, 42);
   // Break crest Z moves toward shore slightly ahead of runup peak
   const cycle01 = ((phase / (Math.PI * 2)) % 1 + 1) % 1;
   const breakCrestZ = lerp(390, 185, cycle01);
   const breakerHeight = Math.sin(cycle01 * Math.PI) * 12;
   const intensity = clamp(Math.pow(Math.max(0, Math.sin(cycle01 * Math.PI)), 1.6), 0, 1);
+
+  if (out) {
+    out.phase = phase;
+    out.cycle01 = cycle01;
+    out.swashZ = swashZ;
+    out.flowVelZ = flowVelZ;
+    out.breakCrestZ = breakCrestZ;
+    out.breakerHeight = breakerHeight;
+    out.intensity = intensity;
+    out.isSurging = flowVelZ < -8;
+    out.isBackwash = flowVelZ > 8;
+    return out;
+  }
 
   return {
     phase,
@@ -258,62 +273,68 @@ export function getBeachHeight(x, z, layout) {
   let h = getBeachHeightBase(x, z);
   if (!layout) return h;
 
-  // Soft nest crater depressions with slight sand rim
-  for (let i = 0; i < layout.nests.length; i++) {
-    const n = layout.nests[i];
-    const dx = x - n.x;
-    const dz = z - n.z;
-    const d2 = dx * dx + dz * dz;
-    const r = n.radius * 1.35;
-    if (d2 < r * r) {
-      const dist = Math.sqrt(d2) / n.radius;
-      if (dist < 1.0) {
-        h -= (1 - dist * dist) * 5.2;
-      } else {
-        const rim = Math.sin(((dist - 1.0) / 0.35) * Math.PI);
-        h += rim * 2.1;
-      }
-    }
-  }
-
-  // Beveled human footprint canyons (max slope <= ~55° so hatchlings can dig-climb out!)
-  for (let i = 0; i < layout.footprints.length; i++) {
-    const fp = layout.footprints[i];
-    const dx = x - fp.x;
-    const dz = z - fp.z;
-    if (Math.abs(dx) > 48 || Math.abs(dz) > 48) continue;
-    const c = Math.cos(-fp.rot);
-    const s = Math.sin(-fp.rot);
-    const lx = (dx * c - dz * s) / fp.rx;
-    const lz = (dx * s + dz * c) / fp.rz;
-    const q = lx * lx + lz * lz;
-    if (q < 1.85) {
-      const r = Math.sqrt(q);
-      if (r < 1.0) {
-        // Soft smooth bowl depression (never vertical wall cliff!)
-        h -= Math.pow(1 - r * r, 0.85) * fp.depth;
-      } else {
-        // Displaced sand rim ridge
-        const rimT = (r - 1.0) / 0.36;
-        if (rimT < 1.0) {
-          h += Math.sin(rimT * Math.PI) * fp.depth * 0.24;
+  // Soft nest crater depressions with slight sand rim (all nests lie at z < -280)
+  if (z < -280) {
+    for (let i = 0; i < layout.nests.length; i++) {
+      const n = layout.nests[i];
+      const dx = x - n.x;
+      const dz = z - n.z;
+      const d2 = dx * dx + dz * dz;
+      const r = n.radius * 1.35;
+      if (d2 < r * r) {
+        const dist = Math.sqrt(d2) / n.radius;
+        if (dist < 1.0) {
+          h -= (1 - dist * dist) * 5.2;
+        } else {
+          const rim = Math.sin(((dist - 1.0) / 0.35) * Math.PI);
+          h += rim * 2.1;
         }
       }
     }
   }
 
-  // Crab burrow crater mounds
-  for (let i = 0; i < layout.burrows.length; i++) {
-    const b = layout.burrows[i];
-    const dx = x - b.x;
-    const dz = z - b.z;
-    const d2 = dx * dx + dz * dz;
-    if (d2 < 900) {
-      const r = Math.sqrt(d2) / b.radius;
-      if (r < 0.7) {
-        h -= (1 - r / 0.7) * 5.0;
-      } else if (r < 1.8) {
-        h += Math.sin(((r - 0.7) / 1.1) * Math.PI) * 3.1;
+  // Beveled human footprint canyons (all footprints lie in z in [-365, 190])
+  if (z > -365 && z < 190) {
+    for (let i = 0; i < layout.footprints.length; i++) {
+      const fp = layout.footprints[i];
+      const dx = x - fp.x;
+      const dz = z - fp.z;
+      if (dx < -48 || dx > 48 || dz < -48 || dz > 48) continue;
+      const c = Math.cos(-fp.rot);
+      const s = Math.sin(-fp.rot);
+      const lx = (dx * c - dz * s) / fp.rx;
+      const lz = (dx * s + dz * c) / fp.rz;
+      const q = lx * lx + lz * lz;
+      if (q < 1.85) {
+        const r = Math.sqrt(q);
+        if (r < 1.0) {
+          // Smooth C1 beveled bowl (zero vertical cliff singularity at r -> 1!)
+          const bowl = 1 - r * r * (3 - 2 * r);
+          h -= bowl * fp.depth;
+        } else {
+          const rimT = (r - 1.0) / 0.36;
+          if (rimT < 1.0) {
+            h += Math.sin(rimT * Math.PI) * fp.depth * 0.24;
+          }
+        }
+      }
+    }
+  }
+
+  // Crab burrow crater mounds (all burrows lie in z in [-160, 175])
+  if (z > -160 && z < 175) {
+    for (let i = 0; i < layout.burrows.length; i++) {
+      const b = layout.burrows[i];
+      const dx = x - b.x;
+      const dz = z - b.z;
+      const d2 = dx * dx + dz * dz;
+      if (d2 < 900) {
+        const r = Math.sqrt(d2) / b.radius;
+        if (r < 0.7) {
+          h -= (1 - r / 0.7) * 5.0;
+        } else if (r < 1.8) {
+          h += Math.sin(((r - 0.7) / 1.1) * Math.PI) * 3.1;
+        }
       }
     }
   }

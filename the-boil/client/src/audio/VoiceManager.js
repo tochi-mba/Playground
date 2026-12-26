@@ -1,13 +1,13 @@
 /**
  * WebRTC proximity voice chat + raw pre-AGC mic SNR stealth detector.
  *
- * Key engineering safeguards baked in:
- * - autoGainControl: false (prevents whispers being boosted to shout level!)
- * - Chrome crbug.com/933677 fix (attaches remote stream to hidden <audio muted autoplay>)
- * - Explicit smoothstep distance GainNode (fixes non-zero inverse-distance tail!)
- * - Audio modes: Headphones 3D HRTF | Living Room Couch Mode | No-Mic Chirps
- * - Physical Room Cluster muting (zero same-room Larsen feedback!)
- * - Screen WakeLock re-acquisition + iOS 'interrupted' AudioContext recovery
+ * Safeguards:
+ * - autoGainControl: false (preserves whisper vs shout stealth dynamic range)
+ * - Chrome crbug.com/933677 fix (hidden muted autoplay <audio> activates MediaStream)
+ * - Explicit smoothstep distance GainNode clamped strictly to 0.0 during gameplay when out of range
+ * - Real per-peer AnalyserNode RMS speech detection for accurate 1–4 kHz surf ducking
+ * - Physical Room Cluster muting (zero same-room Larsen feedback in Couch Mode)
+ * - Listen-only recvonly peer connections so headphone-only players still hear teammates
  */
 export class VoiceManager {
   constructor(socket, soundscape) {
@@ -19,7 +19,7 @@ export class VoiceManager {
     this.usePtt = false;
     this.muted = false;
     this.localStream = null;
-    this.peers = new Map(); // peerId -> { pc, audioEl, source, panner, distGain, filter }
+    this.peers = new Map(); // peerId -> { pc, audioEl, source, panner, distGain, filter, analyser, rmsBuf }
     this.peerMeta = new Map(); // peerId -> { audioMode, cluster }
     this.noiseFloorDb = -52;
     this.calibrating = false;
@@ -35,8 +35,10 @@ export class VoiceManager {
     this._analyser = null;
     this._freqData = null;
 
-    this._bindSignaling();
-    this._bindLifecycle();
+    if (socket && typeof document !== 'undefined') {
+      this._bindSignaling();
+      this._bindLifecycle();
+    }
   }
 
   _bindSignaling() {
@@ -72,10 +74,12 @@ export class VoiceManager {
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') {
         this._requestWakeLock();
-        if (this.soundscape?.ctx && this.soundscape.ctx.state === 'interrupted') {
+        if (this.soundscape?.ctx && (this.soundscape.ctx.state === 'suspended' || this.soundscape.ctx.state === 'interrupted')) {
           this.soundscape.ctx.resume().catch(() => {});
         }
-        // Recover dead iOS mic track after phone call
+        if (this._analCtx && (this._analCtx.state === 'suspended' || this._analCtx.state === 'interrupted')) {
+          this._analCtx.resume().catch(() => {});
+        }
         if (this.localStream) {
           const track = this.localStream.getAudioTracks()[0];
           if (track && track.readyState === 'ended') {
@@ -99,7 +103,8 @@ export class VoiceManager {
     if (cluster) this.cluster = cluster;
     if (typeof usePtt === 'boolean') this.usePtt = usePtt;
     if (typeof muted === 'boolean') this.muted = muted;
-    this.socket.emit('voice_config', {
+    this.setPtt(this.pttActive);
+    this.socket?.emit('voice_config', {
       audioMode: this.audioMode,
       cluster: this.cluster,
       muted: this.muted,
@@ -126,18 +131,22 @@ export class VoiceManager {
     }
 
     try {
-      // Safari iOS earpiece bug mitigation
       if (navigator.audioSession) {
         try {
           navigator.audioSession.type = 'play-and-record';
         } catch {}
       }
 
+      // Cleanly stop any prior mic stream tracks before acquiring fresh stream
+      if (this.localStream) {
+        this.localStream.getTracks().forEach((t) => t.stop());
+      }
+
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           echoCancellation: true,
           noiseSuppression: true,
-          autoGainControl: false, // CRITICAL: preserve whisper vs shout dynamic range!
+          autoGainControl: false,
           channelCount: 1,
         },
         video: false,
@@ -146,10 +155,10 @@ export class VoiceManager {
       this.localStream = stream;
       this.micReady = true;
       this.micError = '';
+      this.setPtt(this.pttActive);
       this._setupMicAnalyser(stream);
       this._requestWakeLock();
 
-      // Replace tracks on any existing peers
       const audioTrack = stream.getAudioTracks()[0];
       for (const entry of this.peers.values()) {
         const sender = entry.pc.getSenders().find((s) => s.track?.kind === 'audio');
@@ -168,8 +177,8 @@ export class VoiceManager {
     const AC = window.AudioContext || window.webkitAudioContext;
     if (!AC) return;
     if (!this._analCtx) this._analCtx = new AC();
+    if (this._analCtx.state === 'suspended') this._analCtx.resume().catch(() => {});
     const src = this._analCtx.createMediaStreamSource(stream);
-    // Voice-band bandpass (300–3,400 Hz) to ignore laptop fans & keyboard clicks!
     const bp = this._analCtx.createBiquadFilter();
     bp.type = 'bandpass';
     bp.frequency.value = 1100;
@@ -225,7 +234,6 @@ export class VoiceManager {
       await new Promise((r) => setTimeout(r, 120));
     }
     samples.sort((a, b) => a - b);
-    // Use 70th percentile of room silence as baseline + small safety margin
     const p70 = samples[Math.floor(samples.length * 0.7)] ?? -52;
     this.noiseFloorDb = Math.max(-68, Math.min(-24, p70 + 3.5));
     this.calibrating = false;
@@ -238,8 +246,8 @@ export class VoiceManager {
       this.peerMeta.set(p.id, { audioMode: p.audioMode, cluster: p.cluster });
       if (p.id === myId || !p.connected) continue;
       valid.add(p.id);
-      if (this.audioMode === 'nomic' || !this.micReady) continue;
-      // Only initiate from lower socketId to avoid offer glare
+      if (this.audioMode === 'nomic') continue;
+      // Allow initiating even without mic (recvonly transceiver) so headphone listeners hear teammates!
       if (!this.peers.has(p.id) && myId < p.id) {
         this._initiatePeer(p.id);
       }
@@ -257,9 +265,11 @@ export class VoiceManager {
     const existing = this.peers.get(peerId);
     if (existing) return existing.pc;
 
-    const pc = new RTCPeerConnection({ iceServers: [] }); // Pure LAN ICE!
+    const pc = new RTCPeerConnection({ iceServers: [] });
     if (this.localStream) {
       this.localStream.getAudioTracks().forEach((t) => pc.addTrack(t, this.localStream));
+    } else if (typeof pc.addTransceiver === 'function') {
+      pc.addTransceiver('audio', { direction: 'recvonly' });
     }
 
     pc.onicecandidate = (ev) => {
@@ -268,11 +278,10 @@ export class VoiceManager {
       }
     };
 
-    const entry = { pc, audioEl: null, panner: null, distGain: null, filter: null };
+    const entry = { pc, audioEl: null, panner: null, distGain: null, filter: null, analyser: null, rmsBuf: null };
     pc.ontrack = (ev) => {
       const stream = ev.streams[0];
       if (!stream) return;
-      // Chrome crbug.com/933677 fix: hidden muted <audio> keeps WebRTC MediaStream active!
       if (!this._hiddenBin) {
         this._hiddenBin = document.createElement('div');
         this._hiddenBin.style.display = 'none';
@@ -300,14 +309,21 @@ export class VoiceManager {
         const distGain = ctx.createGain();
         distGain.gain.value = 0;
 
+        // Per-peer analyser for true speech-energy detection (fixes false surf ducking!)
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 256;
+
         src.connect(filter);
         filter.connect(panner);
         panner.connect(distGain);
-        distGain.connect(this.soundscape.masterGain || ctx.destination);
+        distGain.connect(analyser);
+        analyser.connect(this.soundscape.masterGain || ctx.destination);
 
         entry.filter = filter;
         entry.panner = panner;
         entry.distGain = distGain;
+        entry.analyser = analyser;
+        entry.rmsBuf = new Float32Array(analyser.fftSize);
       }
     };
 
@@ -325,9 +341,18 @@ export class VoiceManager {
   }
 
   /**
+   * Pure smoothstep proximity attenuation helper (exported/testable!).
+   */
+  static computeProximityGain(dist, carried = false) {
+    const maxRange = carried ? 750 : 340;
+    const t = Math.max(0, Math.min(1, 1 - dist / maxRange));
+    return t * t * (3 - 2 * t);
+  }
+
+  /**
    * Update 3D spatial position, smoothstep distance falloff, and same-room cluster muting!
    */
-  updateSpatial(listener, remotePositionsMap = new Map()) {
+  updateSpatial(listener, remotePositionsMap = new Map(), inMatch = true) {
     const ctx = this.soundscape?.ctx;
     if (!ctx || !listener) return;
     const now = ctx.currentTime;
@@ -347,15 +372,19 @@ export class VoiceManager {
     for (const [peerId, entry] of this.peers.entries()) {
       if (!entry.distGain || !entry.panner) continue;
       const meta = this.peerMeta.get(peerId);
-      const sameRoom = meta && meta.cluster === this.cluster;
-      if (this.audioMode !== 'headphones' || (sameRoom && this.audioMode === 'couch')) {
+      const sameRoom = Boolean(meta && meta.cluster === this.cluster);
+      const eitherCouch = this.audioMode === 'couch' || meta?.audioMode === 'couch';
+
+      // Mute if no-mic OR if same physical room has a Couch/speaker user (prevents Larsen feedback!)
+      if (this.audioMode === 'nomic' || (sameRoom && eitherCouch)) {
         entry.distGain.gain.setTargetAtTime(0, now, 0.05);
         continue;
       }
 
       const rp = remotePositionsMap.get(peerId);
       if (!rp) {
-        entry.distGain.gain.setTargetAtTime(0.35, now, 0.1);
+        // Strict 0.0 during gameplay when out of range or hidden (fixes anti-ESP & infinite range leak!)
+        entry.distGain.gain.setTargetAtTime(inMatch ? 0.0 : 0.35, now, 0.08);
         continue;
       }
 
@@ -364,15 +393,21 @@ export class VoiceManager {
       entry.panner.positionZ.setTargetAtTime(rp.z, now, 0.05);
 
       const d = Math.hypot(rp.x - listener.x, rp.y - listener.y, rp.z - listener.z);
-      const maxRange = rp.carrying ? 750 : 340; // Carried screams travel 2.5× farther across beach!
-      const t = Math.max(0, Math.min(1, 1 - d / maxRange));
-      const gain = t * t * (3 - 2 * t); // explicit smoothstep clamp to 0.0!
+      const gain = VoiceManager.computeProximityGain(d, Boolean(rp.carrying || rp.carried));
       entry.distGain.gain.setTargetAtTime(gain, now, 0.05);
       if (entry.filter) {
         const lpf = rp.state === 8 ? 650 : rp.state === 0 ? 520 : 18000;
         entry.filter.frequency.setTargetAtTime(lpf, now, 0.1);
       }
-      if (gain > 0.12) speaking = true;
+
+      // True speech RMS detection (only duck ocean surf when someone is ACTUALLY talking!)
+      if (gain > 0.06 && entry.analyser && entry.rmsBuf) {
+        entry.analyser.getFloatTimeDomainData(entry.rmsBuf);
+        let sum = 0;
+        for (let i = 0; i < entry.rmsBuf.length; i++) sum += entry.rmsBuf[i] * entry.rmsBuf[i];
+        const rms = Math.sqrt(sum / entry.rmsBuf.length);
+        if (rms > 0.015) speaking = true;
+      }
     }
     this.anyRemoteSpeaking = speaking;
   }

@@ -87,6 +87,15 @@ export class VoiceSignaling {
       meta.level = rawLevel;
       meta.snr = snrDb;
 
+      // Restore audioMode/cluster from RoomManager if socket reconnected
+      if (room) {
+        const p = room.players.get(socket.id);
+        if (p) {
+          if (p.audioMode) meta.audioMode = p.audioMode;
+          if (p.cluster) meta.cluster = p.cluster;
+        }
+      }
+
       if (!room || !room.sim || !room.sim.running) {
         // Still echo mic state inside The Nest Lobby for live voice bars
         if (room) {
@@ -106,8 +115,8 @@ export class VoiceSignaling {
         roomPeaks = [];
         this.recentPeaks.set(room.code, roomPeaks);
       }
-      // Prune peaks older than 60 ms
-      while (roomPeaks.length > 0 && now - roomPeaks[0].ts > 60) {
+      // Prune peaks older than 90 ms
+      while (roomPeaks.length > 0 && now - roomPeaks[0].ts > 90) {
         roomPeaks.shift();
       }
 
@@ -115,7 +124,7 @@ export class VoiceSignaling {
       if (snrDb >= 10 && meta.audioMode !== 'nomic') {
         for (let i = roomPeaks.length - 1; i >= 0; i--) {
           const p = roomPeaks[i];
-          if (p.socketId !== socket.id && p.cluster === cluster && now - p.ts <= 24) {
+          if (p.socketId !== socket.id && p.cluster === cluster && now - p.ts <= 50) {
             if (p.snrDb > snrDb + 5.5) {
               suppressedAsBleed = true;
               break;

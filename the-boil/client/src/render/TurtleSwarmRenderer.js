@@ -1,223 +1,392 @@
 import * as THREE from 'three';
-import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { TURTLE_STATE } from '@shared/constants.js';
-import { getBeachHeight } from '@shared/terrain.js';
+import { getBeachHeight, getBeachNormal, getWaterHeight, getWaveState } from '@shared/terrain.js';
 
-function buildHatchlingGeometry() {
-  // Anatomically readable 20× scaled hatchling (~5 units long visually for crisp readability!)
-  const parts = [];
+const UP = new THREE.Vector3(0, 1, 0);
 
-  // Domed carapace
-  const shell = new THREE.SphereGeometry(1.9, 10, 7);
-  shell.scale(1.0, 0.56, 1.32);
-  shell.translate(0, 0.8, 0);
-  parts.push(shell);
+/**
+ * Clean indexed smooth fallback geometry used only in headless Node unit tests
+ * or before Blender .glb models finish loading.
+ */
+function buildFallbackHatchlingGeometry() {
+  const geo = new THREE.SphereGeometry(1.5, 14, 10);
+  geo.scale(0.92, 0.56, 1.24);
+  geo.translate(0, 0.72, 0);
+  const count = geo.attributes.position.count;
+  const uv1 = new Float32Array(count * 2);
+  const col = new Float32Array(count * 3);
+  for (let i = 0; i < count; i++) {
+    uv1[i * 2] = 0;
+    uv1[i * 2 + 1] = 0;
+    col[i * 3] = 0.25;
+    col[i * 3 + 1] = 0.27;
+    col[i * 3 + 2] = 0.21;
+  }
+  geo.setAttribute('uv1', new THREE.BufferAttribute(uv1, 2));
+  geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  geo.computeVertexNormals();
+  return geo;
+}
 
-  // Subtle central dorsal ridge
-  const ridge = new THREE.BoxGeometry(0.42, 0.34, 3.6);
-  ridge.translate(0, 1.68, 0.0);
-  parts.push(ridge);
+function patchSwarmTurtleShader(shader, isDepth = false) {
+  shader.uniforms.uTime = { value: 0 };
+  const commonDecls = /* glsl */ `
+      #include <common>
+      attribute vec4 aAnim;   // x=phase, y=state, z=wetness, w=tint
+      attribute vec2 uv1;     // x=regionId/6.0 (0=shell,1=head,2=FL,3=FR,4=RL,5=RR), y=jointDist(0..1)
+      ${isDepth ? '' : 'varying float vWetness;\n      varying float vTint;\n      varying float vRegion;'}
 
-  // Head (+Z forward)
-  const head = new THREE.SphereGeometry(0.82, 8, 6);
-  head.scale(0.95, 0.78, 1.18);
-  head.translate(0, 0.72, 2.72);
-  parts.push(head);
+      mat2 rot2d(float a) {
+        float c = cos(a);
+        float s = sin(a);
+        return mat2(c, -s, s, c);
+      }
+      `;
 
-  // Long paddle front flippers (signature sea turtle silhouette!)
-  const leftFlip = new THREE.BoxGeometry(3.2, 0.24, 0.92);
-  leftFlip.rotateY(-0.28);
-  leftFlip.translate(-2.35, 0.42, 0.88);
-  parts.push(leftFlip);
+  const stateSetup = /* glsl */ `
+      float tPh = aAnim.x;
+      float tSt = aAnim.y;
+      float tReg = floor(uv1.x * 6.0 + 0.5);
+      float tDist = uv1.y;
+      bool tMoving = (tSt == 1.0 || tSt == 3.0 || tSt == 6.0 || tSt == 12.0);
+      bool tSwim = (tSt == 7.0 || tSt == 8.0);
+      bool tFlip = (tSt == 5.0);
+      bool tTuck = (tSt == 4.0);
+      float bodyRoll = tMoving ? sin(tPh) * 0.085 : (tSwim ? sin(tPh) * 0.04 : 0.0);
+      float bodyPitch = tSwim ? cos(tPh) * 0.075 : (tMoving ? abs(sin(tPh)) * 0.045 : 0.0);
+      `;
 
-  const rightFlip = new THREE.BoxGeometry(3.2, 0.24, 0.92);
-  rightFlip.rotateY(0.28);
-  rightFlip.translate(2.35, 0.42, 0.88);
-  parts.push(rightFlip);
+  shader.vertexShader = shader.vertexShader.replace('#include <common>', commonDecls);
 
-  // Rear steering paddles
-  const rearL = new THREE.BoxGeometry(1.45, 0.22, 0.85);
-  rearL.rotateY(0.35);
-  rearL.translate(-1.25, 0.35, -2.05);
-  parts.push(rearL);
+  if (!isDepth) {
+    shader.vertexShader = shader.vertexShader.replace(
+      '#include <beginnormal_vertex>',
+      /* glsl */ `
+      #include <beginnormal_vertex>
+      ${stateSetup}
 
-  const rearR = new THREE.BoxGeometry(1.45, 0.22, 0.85);
-  rearR.rotateY(-0.35);
-  rearR.translate(1.25, 0.35, -2.05);
-  parts.push(rearR);
+      objectNormal.xy = rot2d(bodyRoll) * objectNormal.xy;
+      objectNormal.yz = rot2d(bodyPitch) * objectNormal.yz;
 
-  // Ensure matching attributes for mergeGeometries
-  const clean = parts.map((g) => {
-    const nonIdx = g.toNonIndexed();
-    nonIdx.deleteAttribute('uv');
-    nonIdx.computeVertexNormals();
-    return nonIdx;
-  });
+      if (tReg >= 2.0 && tReg <= 5.0) {
+        float side = (tReg == 2.0 || tReg == 4.0) ? -1.0 : 1.0;
+        bool isFront = (tReg == 2.0 || tReg == 3.0);
+        float limbOff = tSwim ? 0.0 : (isFront ? (side > 0.0 ? 0.0 : 3.14159) : (side > 0.0 ? 3.14159 : 0.0));
+        float lagPh = tPh + limbOff - tDist * 0.75;
+        float sweep = 0.0;
+        float lift = 0.0;
+        if (tTuck) {
+          sweep = -side * (isFront ? 0.65 : 0.35);
+          lift = 0.06;
+        } else if (tSwim) {
+          sweep = isFront ? cos(lagPh) * 0.42 * side : sin(lagPh * 0.5) * 0.14 * side;
+          lift = isFront ? sin(lagPh) * 0.58 * side : cos(lagPh * 0.5) * 0.16 * side;
+        } else if (tFlip) {
+          sweep = sin(tPh * 1.6 + side * 2.1 + (isFront ? 0.0 : 1.3)) * 0.55;
+          lift = cos(tPh * 1.6 + side * 1.7) * 0.48;
+        } else if (tMoving) {
+          float fWave = sin(lagPh) + 0.28 * sin(2.0 * lagPh - 0.6);
+          sweep = fWave * (isFront ? 0.52 : 0.36) * side;
+          lift = max(0.0, cos(lagPh)) * (isFront ? 0.28 : 0.16) * side;
+        }
+        objectNormal.xz = rot2d(sweep * (0.35 + 0.65 * tDist)) * objectNormal.xz;
+        objectNormal.xy = rot2d(lift * (0.35 + 0.65 * tDist)) * objectNormal.xy;
+      }
+      `
+    );
+  }
 
-  const merged = mergeGeometries(clean, false);
-  merged.computeVertexNormals();
-  return merged;
+  shader.vertexShader = shader.vertexShader.replace(
+    '#include <begin_vertex>',
+    /* glsl */ `
+      #include <begin_vertex>
+      ${isDepth ? stateSetup : 'vWetness = aAnim.z;\n      vTint = aAnim.w;\n      vRegion = tReg;'}
+
+      if (tReg == 1.0) {
+        // Head pivot at neck socket (0, 0.72, 1.38)
+        vec3 piv = vec3(0.0, 0.72, 1.38);
+        vec3 rel = transformed - piv;
+        if (tTuck) {
+          rel.z -= 0.58 * tDist;
+          rel.y -= 0.12 * tDist;
+        } else {
+          float nod = tMoving ? sin(tPh * 2.0) * 0.09 : (tSwim ? cos(tPh) * 0.08 : sin(tPh * 0.6) * 0.03);
+          float look = tMoving ? sin(tPh) * 0.09 : 0.0;
+          rel.yz = rot2d(nod * tDist) * rel.yz;
+          rel.xz = rot2d(look * tDist) * rel.xz;
+        }
+        transformed = piv + rel;
+      } else if (tReg >= 2.0 && tReg <= 5.0) {
+        float side = (tReg == 2.0 || tReg == 4.0) ? -1.0 : 1.0;
+        bool isFront = (tReg == 2.0 || tReg == 3.0);
+        vec3 piv = isFront ? vec3(side * 1.00, 0.54, 0.86) : vec3(side * 0.68, 0.44, -1.24);
+        vec3 rel = transformed - piv;
+
+        float limbOff = tSwim ? 0.0 : (isFront ? (side > 0.0 ? 0.0 : 3.14159) : (side > 0.0 ? 3.14159 : 0.0));
+        float lagPh = tPh + limbOff - tDist * 0.75;
+        float sweep = 0.0;
+        float lift = 0.0;
+        float twist = 0.0;
+
+        if (tTuck) {
+          sweep = -side * (isFront ? 0.65 : 0.35);
+          lift = 0.06 * side;
+        } else if (tSwim) {
+          sweep = isFront ? cos(lagPh) * 0.44 * side : sin(lagPh * 0.5) * 0.14 * side;
+          lift = isFront ? sin(lagPh) * 0.60 * side : cos(lagPh * 0.5) * 0.16 * side;
+          twist = isFront ? cos(lagPh) * 0.35 : 0.0;
+        } else if (tFlip) {
+          sweep = sin(tPh * 1.6 + side * 2.1 + (isFront ? 0.0 : 1.3)) * 0.55;
+          lift = cos(tPh * 1.6 + side * 1.7) * 0.48;
+        } else if (tMoving) {
+          float fWave = sin(lagPh) + 0.28 * sin(2.0 * lagPh - 0.6);
+          sweep = fWave * (isFront ? 0.54 : 0.36) * side;
+          lift = (max(0.0, cos(lagPh)) * 0.32 - 0.06) * (isFront ? 1.0 : 0.65) * side;
+          twist = isFront ? cos(lagPh) * 0.18 : 0.0;
+        } else {
+          lift = sin(tPh * 0.5) * 0.025 * side;
+        }
+
+        float w = 0.25 + 0.75 * tDist;
+        rel.yz = rot2d(twist * w) * rel.yz;
+        rel.xy = rot2d(lift * w) * rel.xy;
+        rel.xz = rot2d(sweep * w) * rel.xz;
+        transformed = piv + rel;
+      }
+
+      // Couple subtle biological body heave, pitch & roll to crawl/swim cycle
+      vec3 bodyPiv = vec3(0.0, 0.55, 0.0);
+      vec3 bRel = transformed - bodyPiv;
+      bRel.xy = rot2d(bodyRoll) * bRel.xy;
+      bRel.yz = rot2d(bodyPitch) * bRel.yz;
+      float heave = tMoving ? abs(sin(tPh)) * 0.10 : (tSwim ? sin(tPh - 0.5) * 0.18 : sin(tPh * 0.5) * 0.02);
+      transformed = bodyPiv + bRel + vec3(0.0, heave, 0.0);
+      `
+  );
+
+  if (!isDepth) {
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        /* glsl */ `
+        #include <common>
+        varying float vWetness;
+        varying float vTint;
+        varying float vRegion;
+        `
+      )
+      .replace(
+        '#include <color_fragment>',
+        /* glsl */ `
+        #include <color_fragment>
+        // Preserve Blender anatomical vertex colors (scutes, pale cream plastron, glossy eyes, pale flipper trim)
+        // while applying subtle biological melanin tint variation & realistic wet darkening!
+        vec3 oliveShift = vec3(0.92, 1.02, 0.90);
+        vec3 umberShift = vec3(1.10, 0.98, 0.88);
+        vec3 melanin = mix(oliveShift, umberShift, vTint);
+        diffuseColor.rgb *= melanin;
+        diffuseColor.rgb *= mix(1.08, 0.72, vWetness);
+        `
+      )
+      .replace(
+        '#include <roughnessmap_fragment>',
+        /* glsl */ `
+        #include <roughnessmap_fragment>
+        roughnessFactor = mix(clamp(roughnessFactor, 0.58, 0.88), 0.36, vWetness);
+        `
+      )
+      .replace(
+        '#include <lights_physical_fragment>',
+        /* glsl */ `
+        #include <lights_physical_fragment>
+        #ifdef USE_CLEARCOAT
+          material.clearcoat = mix(0.04, 0.34, vWetness);
+          material.clearcoatRoughness = mix(0.55, 0.26, vWetness);
+        #endif
+        `
+      );
+  }
 }
 
 /**
- * Renders up to 1,500 turtles in 1 single GPU InstancedMesh draw call using GPU vertex
- * animation (alternating front flipper crawl, panic scramble, upside-down kicking, swim),
- * plus detailed Hero turtle mesh for the local player & rocking lobby eggs!
+ * Renders up to 1,500 sculpted Blender sea-turtle hatchlings in 1 GPU InstancedMesh draw call
+ * with true anatomical joint-pivot animation, matching-silhouette Hero turtle, quaternion terrain
+ * slope alignment, buoyant surface swimming, and dimpled parchment lobby nest eggs.
  */
 export class TurtleSwarmRenderer {
-  constructor(scene, maxCount = 1500) {
+  constructor(scene, maxCount = 1500, assets = null) {
     this.scene = scene;
     this.maxCount = maxCount;
+    this.assets = assets;
     this.count = 0;
+    this._layout = null;
+    this._lastHeroTime = 0;
+    this._heroPhase = 0;
+    this._heroTuckBlend = 0;
+    this._heroFlipBlend = 0;
+    this._heroSwimBlend = 0;
+    this._heroWetness = 0.85;
+    this._heroPos = new THREE.Vector3();
+    this._heroYaw = 0;
+    this._heroInit = false;
 
-    this.baseGeo = buildHatchlingGeometry();
     this.animAttr = new THREE.InstancedBufferAttribute(new Float32Array(maxCount * 4), 4);
-    this.baseGeo.setAttribute('aAnim', this.animAttr);
+    this._normCache = new Float32Array(maxCount * 3);
+    for (let i = 0; i < maxCount; i++) this._normCache[i * 3 + 1] = 1;
+    this._syncFrame = 0;
 
-    this.mat = new THREE.MeshStandardMaterial({
-      color: 0x3b493d,
-      roughness: 0.38,
-      metalness: 0.08,
-    });
+    this.baseGeo = null;
+    this.instanced = null;
+    this.shaderRef = null;
+    this.depthShaderRef = null;
 
-    this.mat.onBeforeCompile = (shader) => {
-      shader.uniforms.uTime = { value: 0 };
-      shader.vertexShader = shader.vertexShader
-        .replace(
-          '#include <common>',
-          /* glsl */ `
-          #include <common>
-          attribute vec4 aAnim; // x=phase, y=state, z=wetness, w=tint
-          varying float vWetness;
-          varying float vTint;
-          `
-        )
-        .replace(
-          '#include <begin_vertex>',
-          /* glsl */ `
-          #include <begin_vertex>
-          float ph = aAnim.x;
-          float st = aAnim.y;
-          vWetness = aAnim.z;
-          vTint = aAnim.w;
-
-          // GPU Flipper rowing & swim animation!
-          bool isFlipper = abs(transformed.x) > 1.35;
-          if (isFlipper) {
-            float side = sign(transformed.x);
-            float amp = (st == 2.0 || st == 4.0) ? 0.06 : (st == 7.0 || st == 8.0) ? 0.55 : 0.36;
-            float stroke = sin(ph + (st == 7.0 ? 0.0 : side * 1.4));
-            transformed.y += stroke * amp * (abs(transformed.x) - 1.0);
-            transformed.z += cos(ph + side * 1.4) * amp * 0.65;
-          }
-          // Subtle tuck when playing dead
-          if (st == 4.0 && transformed.z > 1.8) {
-            transformed.z -= 0.75;
-          }
-          `
-        );
-
-      shader.fragmentShader = shader.fragmentShader
-        .replace(
-          '#include <common>',
-          /* glsl */ `
-          #include <common>
-          varying float vWetness;
-          varying float vTint;
-          `
-        )
-        .replace(
-          '#include <color_fragment>',
-          /* glsl */ `
-          #include <color_fragment>
-          // Subtle carapace melanin tint variation shared identically across AI & Humans!
-          vec3 darkOlive = vec3(0.19, 0.24, 0.19);
-          vec3 warmSlate = vec3(0.28, 0.26, 0.22);
-          vec3 seaTint = mix(darkOlive, warmSlate, vTint);
-          diffuseColor.rgb = mix(seaTint * 1.15, seaTint * 0.62, vWetness);
-          `
-        )
-        .replace(
-          '#include <roughnessmap_fragment>',
-          /* glsl */ `
-          #include <roughnessmap_fragment>
-          roughnessFactor = mix(0.78, 0.14, vWetness);
-          `
-        );
-      this.shaderRef = shader;
-    };
-
-    this.instanced = new THREE.InstancedMesh(this.baseGeo, this.mat, maxCount);
-    this.instanced.castShadow = true;
-    this.instanced.receiveShadow = true;
-    this.instanced.frustumCulled = false;
-    this.scene.add(this.instanced);
-
-    // Local Player Hero articulated turtle mesh (visible scutes + glossy eyes + crisp flipper swing)
-    this.heroGroup = this._buildHeroMesh();
+    this.heroGroup = new THREE.Group();
     this.heroGroup.visible = false;
     this.scene.add(this.heroGroup);
 
-    // Cozy Nest Lobby rocking eggs
     this.lobbyEggsGroup = new THREE.Group();
     this.lobbyEggsGroup.visible = false;
     this.scene.add(this.lobbyEggsGroup);
     this._lobbyEggMeshes = [];
 
     this._dummy = new THREE.Object3D();
-    this._tmpColor = new THREE.Color();
+    this._tmpNorm = { x: 0, y: 1, z: 0 };
+    this._tmpVec = new THREE.Vector3();
+    this._qSlope = new THREE.Quaternion();
+    this._qYaw = new THREE.Quaternion();
+    this._qLocal = new THREE.Quaternion();
+    this._eulerLocal = new THREE.Euler(0, 0, 0, 'YXZ');
+
+    this._buildInstancedSwarm();
+    this._buildHeroMesh();
+  }
+
+  setAssets(assets) {
+    this.assets = assets;
+    this._buildInstancedSwarm();
+    this._buildHeroMesh();
+  }
+
+  _extractSwarmGeometry() {
+    const model = this.assets?.models?.hatchlingSwarm;
+    if (model) {
+      let found = null;
+      model.traverse((c) => {
+        if (c.isMesh && !found) found = c.geometry.clone();
+      });
+      if (found) {
+        if (!found.attributes.uv1) {
+          const uv1 = new Float32Array(found.attributes.position.count * 2);
+          found.setAttribute('uv1', new THREE.BufferAttribute(uv1, 2));
+        }
+        return found;
+      }
+    }
+    return buildFallbackHatchlingGeometry();
+  }
+
+  _buildInstancedSwarm() {
+    if (this.instanced) {
+      this.scene.remove(this.instanced);
+      if (this.baseGeo) this.baseGeo.dispose();
+    }
+
+    const tex = this.assets?.textures || {};
+    this.baseGeo = this._extractSwarmGeometry();
+    this.baseGeo.setAttribute('aAnim', this.animAttr);
+
+    this.mat = new THREE.MeshPhysicalMaterial({
+      color: 0xffffff,
+      vertexColors: true,
+      normalMap: tex.turtleNormal || null,
+      normalScale: new THREE.Vector2(0.95, 0.95),
+      roughnessMap: tex.turtleRoughness || null,
+      roughness: 0.68,
+      metalness: 0.02,
+      clearcoat: 0.12,
+      clearcoatRoughness: 0.34,
+      envMapIntensity: 0.45,
+    });
+
+    this.mat.onBeforeCompile = (shader) => {
+      patchSwarmTurtleShader(shader, false);
+      this.shaderRef = shader;
+    };
+
+    const depthMat = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking });
+    depthMat.onBeforeCompile = (shader) => {
+      patchSwarmTurtleShader(shader, true);
+      this.depthShaderRef = shader;
+    };
+
+    this.instanced = new THREE.InstancedMesh(this.baseGeo, this.mat, this.maxCount);
+    this.instanced.customDepthMaterial = depthMat;
+    this.instanced.castShadow = true;
+    this.instanced.receiveShadow = true;
+    this.instanced.frustumCulled = false;
+    this.instanced.count = this.count;
+    this.scene.add(this.instanced);
   }
 
   _buildHeroMesh() {
-    const grp = new THREE.Group();
-    const shellMat = new THREE.MeshStandardMaterial({ color: 0x354738, roughness: 0.22, metalness: 0.08 });
-    const skinMat = new THREE.MeshStandardMaterial({ color: 0x4b5c49, roughness: 0.35 });
-    const eyeMat = new THREE.MeshStandardMaterial({ color: 0x090b0d, roughness: 0.06, metalness: 0.2 });
+    while (this.heroGroup.children.length > 0) {
+      this.heroGroup.remove(this.heroGroup.children.pop());
+    }
 
-    const shell = new THREE.Mesh(new THREE.SphereGeometry(2.05, 14, 10), shellMat);
-    shell.scale.set(1.0, 0.56, 1.34);
-    shell.position.y = 0.9;
-    shell.castShadow = true;
-    grp.add(shell);
+    const tex = this.assets?.textures || {};
+    this.heroMat = new THREE.MeshPhysicalMaterial({
+      color: 0xffffff,
+      vertexColors: true,
+      normalMap: tex.turtleNormal || null,
+      normalScale: new THREE.Vector2(1.05, 1.05),
+      roughnessMap: tex.turtleRoughness || null,
+      roughness: 0.66,
+      metalness: 0.02,
+      clearcoat: 0.12,
+      clearcoatRoughness: 0.32,
+      envMapIntensity: 0.42,
+    });
 
-    const rim = new THREE.Mesh(new THREE.TorusGeometry(1.9, 0.22, 6, 16), shellMat);
-    rim.rotation.x = Math.PI / 2;
-    rim.scale.set(1.0, 1.28, 0.7);
-    rim.position.y = 0.55;
-    grp.add(rim);
+    const rig = new THREE.Group();
+    const heroModel = this.assets?.models?.hatchlingHero;
+    const parts = { carapace: null, head: null, flipL: null, flipR: null, rearL: null, rearR: null, tail: null };
 
-    const head = new THREE.Mesh(new THREE.SphereGeometry(0.88, 12, 10), skinMat);
-    head.scale.set(0.95, 0.78, 1.2);
-    head.position.set(0, 0.85, 2.85);
-    head.castShadow = true;
-    grp.add(head);
+    if (heroModel) {
+      const clone = heroModel.clone(true);
+      clone.traverse((c) => {
+        if (c.isMesh) {
+          c.material = this.heroMat;
+          c.castShadow = true;
+          c.receiveShadow = true;
+          if (c.name === 'Carapace') parts.carapace = c;
+          else if (c.name === 'Head') parts.head = c;
+          else if (c.name === 'FlipperFL') parts.flipL = c;
+          else if (c.name === 'FlipperFR') parts.flipR = c;
+          else if (c.name === 'FlipperRL') parts.rearL = c;
+          else if (c.name === 'FlipperRR') parts.rearR = c;
+          else if (c.name === 'Tail') parts.tail = c;
+        }
+      });
+      rig.add(clone);
+    } else {
+      const fallback = new THREE.Mesh(buildFallbackHatchlingGeometry(), this.heroMat);
+      fallback.castShadow = true;
+      fallback.receiveShadow = true;
+      rig.add(fallback);
+      parts.carapace = fallback;
+    }
 
-    const eyeL = new THREE.Mesh(new THREE.SphereGeometry(0.2, 8, 6), eyeMat);
-    eyeL.position.set(-0.56, 1.08, 3.45);
-    const eyeR = eyeL.clone();
-    eyeR.position.x = 0.56;
-    grp.add(eyeL, eyeR);
+    // Store initial rest transforms so animations compose cleanly without drift
+    for (const key of Object.keys(parts)) {
+      const obj = parts[key];
+      if (obj) {
+        obj.userData.restPos = obj.position.clone();
+        obj.userData.restRot = obj.rotation.clone();
+      }
+    }
 
-    const flipGeo = new THREE.BoxGeometry(3.4, 0.24, 1.0);
-    flipGeo.translate(1.5, 0, 0);
-    const flipR = new THREE.Mesh(flipGeo, skinMat);
-    flipR.position.set(1.1, 0.5, 0.9);
-    flipR.castShadow = true;
-    const flipL = new THREE.Mesh(flipGeo, skinMat);
-    flipL.scale.x = -1;
-    flipL.position.set(-1.1, 0.5, 0.9);
-    flipL.castShadow = true;
-    grp.add(flipL, flipR);
-
-    const rearGeo = new THREE.BoxGeometry(1.5, 0.2, 0.85);
-    const rearL = new THREE.Mesh(rearGeo, skinMat);
-    rearL.position.set(-1.25, 0.4, -2.1);
-    const rearR = new THREE.Mesh(rearGeo, skinMat);
-    rearR.position.set(1.25, 0.4, -2.1);
-    grp.add(rearL, rearR);
-
-    grp.userData = { head, flipL, flipR, rearL, rearR, shell };
-    return grp;
+    this.heroGroup.add(rig);
+    this.heroGroup.userData = { rig, ...parts };
   }
 
   showLobbyEggs(players, nest, layout = null) {
@@ -227,11 +396,23 @@ export class TurtleSwarmRenderer {
     this._lobbyEggMeshes = [];
     this.lobbyEggsGroup.visible = true;
     this.instanced.visible = false;
+
     const nx = nest ? nest.x : -115;
     const nz = nest ? nest.z : -385;
-    const eggGeo = new THREE.SphereGeometry(5.6, 16, 12);
+    const tex = this.assets?.textures || {};
+    const eggGeo = new THREE.SphereGeometry(5.0, 24, 18);
+    // Subtle leathery organic dimple deformation
+    const ep = eggGeo.attributes.position;
+    for (let i = 0; i < ep.count; i++) {
+      const vx = ep.getX(i);
+      const vy = ep.getY(i);
+      const vz = ep.getZ(i);
+      const d = 1.0 + 0.035 * Math.sin(vx * 0.9 + vy * 1.1) * Math.cos(vz * 0.8);
+      ep.setXYZ(i, vx * d, vy * d * 0.96, vz * d);
+    }
+    eggGeo.computeVertexNormals();
 
-    const nestLight = new THREE.PointLight(0xffb86c, 4500, 140, 1.5);
+    const nestLight = new THREE.PointLight(0xffb86c, 4200, 140, 1.5);
     const centerY = layout ? getBeachHeight(nx, nz, layout) : 34;
     nestLight.position.set(nx, centerY + 18, nz - 8);
     this.lobbyEggsGroup.add(nestLight);
@@ -242,15 +423,20 @@ export class TurtleSwarmRenderer {
       const r = count === 1 ? 0 : 14;
       const ex = nx + Math.cos(a) * r;
       const ez = nz + Math.sin(a) * r;
-      const ey = (layout ? getBeachHeight(ex, ez, layout) : centerY) + 3.8;
+      const ey = (layout ? getBeachHeight(ex, ez, layout) : centerY) + 3.2;
       const mat = new THREE.MeshStandardMaterial({
-        color: p.ready ? 0xf6e6c3 : 0xdccbb0,
-        emissive: p.ready ? 0x6e4b1e : 0x2a1f14,
-        emissiveIntensity: p.ready ? 0.6 : 0.28,
-        roughness: 0.72,
+        color: p.ready ? 0xf7e9cc : 0xe2d2b7,
+        map: tex.eggshellAlbedo || null,
+        normalMap: tex.eggshellNormal || null,
+        normalScale: new THREE.Vector2(0.85, 0.85),
+        emissive: p.ready ? 0x6b471e : 0x261c12,
+        emissiveIntensity: p.ready ? 0.55 : 0.22,
+        roughness: 0.74,
       });
       const m = new THREE.Mesh(eggGeo, mat);
       m.position.set(ex, ey, ez);
+      m.castShadow = true;
+      m.receiveShadow = true;
       m.userData = { ready: p.ready, phase: i * 1.4 };
       this.lobbyEggsGroup.add(m);
       this._lobbyEggMeshes.push(m);
@@ -265,15 +451,19 @@ export class TurtleSwarmRenderer {
   updateLobbyEggs(time) {
     if (!this.lobbyEggsGroup.visible) return;
     for (const m of this._lobbyEggMeshes) {
-      const amp = m.userData.ready ? 0.22 : 0.05;
-      m.rotation.z = Math.sin(time * (m.userData.ready ? 8 : 2.1) + m.userData.phase) * amp;
+      const amp = m.userData.ready ? 0.20 : 0.05;
+      m.rotation.z = Math.sin(time * (m.userData.ready ? 7.5 : 2.1) + m.userData.phase) * amp;
+      m.rotation.x = Math.cos(time * (m.userData.ready ? 5.2 : 1.5) + m.userData.phase) * amp * 0.5;
     }
   }
 
   /**
-   * Sync flat typed-array SwarmEngine buffers into the 1-draw-call GPU InstancedMesh.
+   * Sync flat typed-array SwarmEngine buffers into the 1-draw-call GPU InstancedMesh
+   * using proper Quaternion terrain-normal alignment & buoyant water elevation!
    */
   syncFromSwarm(swarm, time, layout, myTurtleId = -1) {
+    this._layout = layout;
+    this._syncFrame++;
     this.count = swarm.count;
     this.instanced.count = this.count;
     const dummy = this._dummy;
@@ -291,16 +481,41 @@ export class TurtleSwarmRenderer {
 
       const px = swarm.x[i];
       const pz = swarm.z[i];
-      const py = swarm.y[i] || (getBeachHeight(px, pz, layout) + 0.5 + swarm.stackY[i]);
+      const isSwim = s === TURTLE_STATE.SWIM || s === TURTLE_STATE.DIVE;
+      const isFlip = s === TURTLE_STATE.FLIPPED;
+      let py = swarm.y[i];
+      if (!Number.isFinite(py) || py === 0) {
+        py = getBeachHeight(px, pz, layout) + 0.32 + swarm.stackY[i];
+      }
+      if (isFlip) py += 1.28; // Pivot flipped shell ABOVE sand so carapace rests on sand & cream plastron faces up!
+
       const yaw = swarm.yaw[i];
 
+      // Update terrain normal cache staggered every 8 frames (ultra-fast O(1) while hugging slopes!)
+      if (!isSwim && ((i + this._syncFrame) & 7) === 0) {
+        const n = getBeachNormal(px, pz, layout, this._tmpNorm);
+        this._normCache[i * 3] = n.x;
+        this._normCache[i * 3 + 1] = n.y;
+        this._normCache[i * 3 + 2] = n.z;
+      }
+
+      if (isSwim) {
+        this._tmpVec.set(0, 1, 0);
+      } else {
+        this._tmpVec.set(this._normCache[i * 3], this._normCache[i * 3 + 1], this._normCache[i * 3 + 2]);
+      }
+
+      // Proper Quaternion composition: align Up -> TerrainNormal, then Yaw around surface normal, then local Pitch/Roll!
+      this._qSlope.setFromUnitVectors(UP, this._tmpVec);
+      this._qYaw.setFromAxisAngle(UP, yaw);
+      const localPitch = s === TURTLE_STATE.DIVE ? 0.34 : 0;
+      const localRoll = isFlip ? Math.PI + Math.sin(time * 9 + i) * 0.24 : 0;
+      this._eulerLocal.set(localPitch, 0, localRoll, 'YXZ');
+      this._qLocal.setFromEuler(this._eulerLocal);
+
       dummy.position.set(px, py, pz);
-      dummy.rotation.set(
-        s === TURTLE_STATE.DIVE ? 0.3 : 0,
-        yaw,
-        s === TURTLE_STATE.FLIPPED ? Math.PI + Math.sin(time * 8 + i) * 0.28 : 0
-      );
-      const sc = 0.88 + (swarm.tint[i] / 255) * 0.24;
+      dummy.quaternion.copy(this._qSlope).multiply(this._qYaw).multiply(this._qLocal);
+      const sc = 0.90 + (swarm.tint[i] / 255) * 0.22;
       dummy.scale.setScalar(sc);
       dummy.updateMatrix();
       this.instanced.setMatrixAt(i, dummy.matrix);
@@ -315,33 +530,160 @@ export class TurtleSwarmRenderer {
     this.instanced.instanceMatrix.needsUpdate = true;
     this.animAttr.needsUpdate = true;
     if (this.shaderRef) this.shaderRef.uniforms.uTime.value = time;
+    if (this.depthShaderRef) this.depthShaderRef.uniforms.uTime.value = time;
   }
 
   /**
-   * Update local Hero turtle mesh.
+   * Update sculpted articulated local Hero turtle with continuous gait phase, alternating land crawl
+   * vs synchronized bird-flight underwater swimming, smooth Tuck/Flip blends, and terrain-normal alignment!
    */
-  updateHeroTurtle(actor, time) {
+  updateHeroTurtle(actor, time, layout = null) {
     const show = actor && actor.role === 'turtle' && !actor.dead && !actor.survived && actor.state !== TURTLE_STATE.EGG;
     this.heroGroup.visible = show;
-    if (!show) return;
+    if (!show) {
+      this._heroInit = false;
+      return;
+    }
 
-    this.heroGroup.position.set(actor.x, actor.y, actor.z);
-    const flipped = actor.state === TURTLE_STATE.FLIPPED;
-    this.heroGroup.rotation.set(
-      actor.state === TURTLE_STATE.DIVE ? 0.35 : 0,
-      actor.yaw,
-      flipped ? Math.PI + Math.sin(time * 12) * 0.32 : 0
+    const activeLayout = layout || this._layout;
+    const dt = this._lastHeroTime > 0 ? Math.min(0.08, Math.max(0.001, time - this._lastHeroTime)) : 1 / 60;
+    this._lastHeroTime = time;
+
+    // Smooth visual pose tracking (eliminates any micro-step jitter from network snapshots!)
+    if (!this._heroInit) {
+      this._heroPos.set(actor.x, actor.y, actor.z);
+      this._heroYaw = actor.yaw;
+      this._heroInit = true;
+    } else {
+      const aPos = 1 - Math.exp(-20 * dt);
+      this._heroPos.x += (actor.x - this._heroPos.x) * aPos;
+      this._heroPos.y += (actor.y - this._heroPos.y) * aPos;
+      this._heroPos.z += (actor.z - this._heroPos.z) * aPos;
+      let dy = actor.yaw - this._heroYaw;
+      while (dy > Math.PI) dy -= Math.PI * 2;
+      while (dy < -Math.PI) dy += Math.PI * 2;
+      this._heroYaw += dy * (1 - Math.exp(-16 * dt));
+    }
+
+    const st = actor.state;
+    const isSwim = st === TURTLE_STATE.SWIM || st === TURTLE_STATE.DIVE;
+    const isFlip = st === TURTLE_STATE.FLIPPED;
+    const isTuck = st === TURTLE_STATE.TUCK;
+    const isMoving =
+      st === TURTLE_STATE.CRAWL ||
+      st === TURTLE_STATE.SPRINT ||
+      st === TURTLE_STATE.CLIMB ||
+      st === TURTLE_STATE.SWIM ||
+      st === TURTLE_STATE.DIVE;
+
+    // Smooth continuous state blends (zero 1-frame snaps!)
+    const blendFast = 1 - Math.exp(-10 * dt);
+    this._heroTuckBlend += ((isTuck ? 1 : 0) - this._heroTuckBlend) * blendFast;
+    this._heroFlipBlend += ((isFlip ? 1 : 0) - this._heroFlipBlend) * (1 - Math.exp(-8 * dt));
+    this._heroSwimBlend += ((isSwim ? 1 : 0) - this._heroSwimBlend) * (1 - Math.exp(-6 * dt));
+
+    // Dynamic wetness clearcoat & roughness sheen (glossy wet coming out of nest or surf!)
+    const wave = getWaveState(time, this._heroPos.x);
+    const inSwash = this._heroPos.z >= wave.swashZ - 10;
+    if (inSwash) this._heroWetness = Math.min(1, this._heroWetness + dt * 3.5);
+    else this._heroWetness = Math.max(0.12, this._heroWetness - dt * 0.04);
+
+    if (this.heroMat) {
+      this.heroMat.roughness = 0.72 - this._heroWetness * 0.32;
+      this.heroMat.clearcoat = 0.04 + this._heroWetness * 0.28;
+      this.heroMat.clearcoatRoughness = 0.52 - this._heroWetness * 0.24;
+    }
+
+    // Continuous accumulated gait phase (ZERO sprint-toggle phase snaps!)
+    const speedMag = Math.hypot(actor.vx || 0, actor.vz || 0);
+    const phaseRate = isFlip
+      ? 13.0
+      : isMoving
+        ? Math.max(4.5, speedMag * 0.56)
+        : 1.2;
+    this._heroPhase += dt * phaseRate;
+    const ph = this._heroPhase;
+
+    // Terrain normal alignment + buoyant wave pitch
+    if (isSwim || !activeLayout) {
+      this._tmpVec.set(0, 1, 0);
+    } else {
+      const n = getBeachNormal(this._heroPos.x, this._heroPos.z, activeLayout, this._tmpNorm);
+      this._tmpVec.set(n.x, n.y, n.z);
+    }
+    this._qSlope.setFromUnitVectors(UP, this._tmpVec);
+    this._qYaw.setFromAxisAngle(UP, this._heroYaw);
+
+    const crawlRoll = isMoving && !isSwim ? Math.sin(ph) * 0.095 : 0;
+    const crawlYawSway = isMoving && !isSwim ? Math.cos(ph) * 0.055 : 0;
+    const swimHeavePitch = isSwim ? Math.cos(ph) * 0.09 + (st === TURTLE_STATE.DIVE ? 0.34 : 0) : 0;
+    const flipRoll = this._heroFlipBlend * (Math.PI + Math.sin(time * 11) * 0.25);
+
+    this._eulerLocal.set(swimHeavePitch, crawlYawSway, crawlRoll + flipRoll, 'YXZ');
+    this._qLocal.setFromEuler(this._eulerLocal);
+
+    const heaveY = isMoving
+      ? isSwim
+        ? Math.sin(ph - 0.5) * 0.22
+        : Math.abs(Math.sin(ph)) * 0.12
+      : Math.sin(ph) * 0.02;
+
+    this.heroGroup.position.set(
+      this._heroPos.x,
+      this._heroPos.y + heaveY + this._heroFlipBlend * 1.28,
+      this._heroPos.z
     );
+    this.heroGroup.quaternion.copy(this._qSlope).multiply(this._qYaw).multiply(this._qLocal);
 
-    const { head, flipL, flipR } = this.heroGroup.userData;
-    const moving = actor.state === TURTLE_STATE.CRAWL || actor.state === TURTLE_STATE.SPRINT || actor.state === TURTLE_STATE.SWIM || actor.state === TURTLE_STATE.DIVE;
-    const speedMult = actor.state === TURTLE_STATE.SPRINT ? 13 : actor.state === TURTLE_STATE.SWIM ? 10 : 7;
-    const swing = moving ? Math.sin(time * speedMult) * 0.55 : flipped ? Math.sin(time * 14) * 0.7 : 0;
+    // Articulate Blender sub-parts around their exact anatomical joint pivots!
+    const { head, flipL, flipR, rearL, rearR, tail } = this.heroGroup.userData;
+    const tuck = this._heroTuckBlend;
+    const swim = this._heroSwimBlend;
 
-    flipL.rotation.y = 0.25 + swing;
-    flipR.rotation.y = -0.25 - swing;
-    flipL.rotation.z = moving ? Math.cos(time * speedMult) * 0.22 : 0;
-    flipR.rotation.z = moving ? -Math.cos(time * speedMult) * 0.22 : 0;
-    head.position.z = actor.state === TURTLE_STATE.TUCK ? 1.8 : 2.85;
+    if (flipL && flipR) {
+      // Land: alternating diagonal reach-plant-pull; Water: synchronized figure-8 bird-flight!
+      const phL = ph + (1 - swim) * Math.PI;
+      const phR = ph;
+      const landL = Math.sin(phL) + 0.28 * Math.sin(2 * phL - 0.6);
+      const landR = Math.sin(phR) + 0.28 * Math.sin(2 * phR - 0.6);
+
+      const active = isMoving ? 1.0 : 0.0;
+      const flipKickL = this._heroFlipBlend * Math.sin(ph * 1.4) * 0.65;
+      const flipKickR = this._heroFlipBlend * Math.sin(ph * 1.4 + 2.3) * 0.65;
+
+      const sweepL = (landL * 0.58 * (1 - swim) + Math.cos(ph) * 0.48 * swim) * active + flipKickL;
+      const sweepR = (landR * 0.58 * (1 - swim) + Math.cos(ph) * 0.48 * swim) * active + flipKickR;
+
+      const liftL = (Math.max(0, Math.cos(phL)) * 0.34 * (1 - swim) + Math.sin(ph) * 0.66 * swim) * active + flipKickL * 0.6;
+      const liftR = (Math.max(0, Math.cos(phR)) * 0.34 * (1 - swim) + Math.sin(ph) * 0.66 * swim) * active + flipKickR * 0.6;
+
+      const twistL = (Math.cos(phL) * 0.22 * (1 - swim) + Math.cos(ph) * 0.42 * swim) * active;
+      const twistR = (Math.cos(phR) * 0.22 * (1 - swim) + Math.cos(ph) * 0.42 * swim) * active;
+
+      flipL.rotation.set(twistL * (1 - tuck), (-sweepL) * (1 - tuck) + tuck * 0.72, (-liftL) * (1 - tuck));
+      flipR.rotation.set(twistR * (1 - tuck), (sweepR) * (1 - tuck) - tuck * 0.72, (liftR) * (1 - tuck));
+    }
+
+    if (rearL && rearR) {
+      // Rear paddles alternate diagonally opposite front flippers on land, trail cleanly as rudders in water!
+      const active = isMoving ? 1.0 : 0.0;
+      const rSweepL = (Math.sin(ph) * 0.38 * (1 - swim) + Math.sin(ph * 0.5) * 0.14 * swim) * active;
+      const rSweepR = (Math.sin(ph + Math.PI) * 0.38 * (1 - swim) - Math.sin(ph * 0.5) * 0.14 * swim) * active;
+      rearL.rotation.set(0, -rSweepL * (1 - tuck) + tuck * 0.35, -Math.max(0, Math.cos(ph)) * 0.18 * (1 - swim) * active);
+      rearR.rotation.set(0, rSweepR * (1 - tuck) - tuck * 0.35, Math.max(0, Math.cos(ph + Math.PI)) * 0.18 * (1 - swim) * active);
+    }
+
+    if (head && head.userData.restPos) {
+      head.position.copy(head.userData.restPos);
+      head.position.z -= tuck * 0.62;
+      head.position.y -= tuck * 0.12;
+      const nod = isMoving ? Math.sin(ph * 2.0) * 0.10 : Math.sin(ph) * 0.03;
+      const turnLook = Math.max(-0.35, Math.min(0.35, (actor.yaw - this._heroYaw) * 1.4));
+      head.rotation.set(nod * (1 - tuck), turnLook * (1 - tuck), 0);
+    }
+
+    if (tail) {
+      tail.rotation.y = Math.sin(ph) * 0.18 * (isMoving ? 1 : 0.2);
+    }
   }
 }

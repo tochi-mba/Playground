@@ -73,6 +73,7 @@ for (let eat = 0; eat < 3; eat++) {
   gull.grabCooldown = 0;
   gull.x = sim.swarm.x[tid];
   gull.z = sim.swarm.z[tid];
+  gull.y = getBeachHeight(gull.x, gull.z, sim.layout) + 12;
   sim._recordHistory();
   sim._handlePredatorGrabAttempt(gull, { startX: gull.x, startZ: gull.z, endX: gull.x, endZ: gull.z, rewindMs: 0 });
 }

@@ -1,6 +1,77 @@
 import * as THREE from 'three';
-import { BIOMES, WORLD } from '@shared/constants.js';
-import { getBeachHeight } from '@shared/terrain.js';
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
+import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
+import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
+import { BIOMES, WORLD, TURTLE_STATE } from '@shared/constants.js';
+import { getBeachHeight, getWaterHeight } from '@shared/terrain.js';
+
+const CINEMATIC_GRADE_SHADER = {
+  uniforms: {
+    tDiffuse: { value: null },
+    uTime: { value: 0 },
+    uUnderwater: { value: 0 },
+    uVignette: { value: 0.24 },
+    uTint: { value: new THREE.Vector3(1.0, 1.0, 1.0) },
+  },
+  vertexShader: /* glsl */ `
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: /* glsl */ `
+    uniform sampler2D tDiffuse;
+    uniform float uTime;
+    uniform float uUnderwater;
+    uniform float uVignette;
+    uniform vec3 uTint;
+    varying vec2 vUv;
+
+    float hash12(vec2 p) {
+      vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+      p3 += dot(p3, p3.yzx + 33.33);
+      return fract((p3.x + p3.y) * p3.z);
+    }
+
+    void main() {
+      vec2 uv = vUv;
+      // Subtle underwater refraction ripple when diving beneath breaking surf
+      if (uUnderwater > 0.01) {
+        uv.x += sin(uv.y * 28.0 + uTime * 4.5) * 0.0038 * uUnderwater;
+        uv.y += cos(uv.x * 22.0 - uTime * 3.8) * 0.0028 * uUnderwater;
+      }
+
+      vec4 tex = texture2D(tDiffuse, clamp(uv, 0.001, 0.999));
+      vec3 col = tex.rgb * uTint;
+
+      // Underwater depth absorption + subtle caustic shimmer
+      if (uUnderwater > 0.01) {
+        float caust = sin(uv.x * 42.0 + uTime * 3.2) * sin(uv.y * 36.0 - uTime * 2.4);
+        vec3 uwCol = col * vec3(0.42, 0.84, 0.94) + vec3(0.02, 0.09, 0.11) + max(0.0, caust) * vec3(0.03, 0.08, 0.09);
+        col = mix(col, uwCol, uUnderwater * 0.85);
+      }
+
+      // Gentle cinematic contrast lift & warm-highlight / cool-shadow split tone
+      float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
+      col = mix(col, col * vec3(0.95, 0.99, 1.06), (1.0 - smoothstep(0.0, 0.45, luma)) * 0.18);
+      col = mix(col, col * vec3(1.04, 1.01, 0.96), smoothstep(0.5, 1.2, luma) * 0.14);
+
+      // Soft natural lens vignette
+      vec2 centered = vUv - 0.5;
+      float vig = 1.0 - dot(centered, centered) * uVignette * 2.0;
+      col *= clamp(vig, 0.65, 1.0);
+
+      // Fine 8-bit anti-banding film dither (eliminates night sky gradient steps!)
+      float dither = (hash12(gl_FragCoord.xy + fract(uTime) * 17.0) - 0.5) / 140.0;
+      col += dither;
+
+      gl_FragColor = vec4(max(col, 0.0), tex.a);
+    }
+  `,
+};
 
 export class SceneManager {
   constructor(canvas) {
@@ -13,9 +84,9 @@ export class SceneManager {
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.18;
+    this.renderer.toneMappingExposure = 1.15;
     this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
 
     this.scene = new THREE.Scene();
     this.camera = new THREE.PerspectiveCamera(62, window.innerWidth / window.innerHeight, 0.4, 4200);
@@ -23,37 +94,48 @@ export class SceneManager {
     this.biome = BIOMES.florida_moonlight;
     this.quality = 'balanced'; // ultra | balanced | laptop
     this.fovBase = 62;
+    this.currentFov = 62;
     this.cameraBob = 0.6;
     this.camPos = new THREE.Vector3(0, 28, -320);
     this.camLook = new THREE.Vector3(0, 8, 220);
     this.camYaw = 0;
     this.camPitch = 0.16;
-    this.shake = 0;
+    this.trauma = 0;
+    this.underwaterBlend = 0;
+    this._hatchBlend = 1; // 0 = inside egg, smoothly ramps 0->1 over 1.15s on emergence!
+    this._wasEggMode = false;
+    this._shadowFrustum = 175;
+    this._moonDir = new THREE.Vector3(0.18, 0.34, 0.92).normalize();
+    this._envRT = null;
+    this._pmrem = new THREE.PMREMGenerator(this.renderer);
+    this._pmrem.compileEquirectangularShader();
 
     this._buildSky();
     this._buildLights();
+    this._buildComposer();
     this.setBiome('florida_moonlight');
     this.setQuality('balanced');
     this.resize();
   }
 
   _buildSky() {
-    const geo = new THREE.SphereGeometry(2600, 32, 20);
+    const geo = new THREE.SphereGeometry(2600, 40, 24);
     this.skyMat = new THREE.ShaderMaterial({
       side: THREE.BackSide,
       depthWrite: false,
       uniforms: {
-        uTopColor: { value: new THREE.Color(0x040b16) },
-        uHorizonColor: { value: new THREE.Color(0x162942) },
-        uMoonDir: { value: new THREE.Vector3(0.18, 0.36, 0.91).normalize() },
-        uMoonColor: { value: new THREE.Color(0xcde0ff) },
+        uTopColor: { value: new THREE.Color(0x050d1b) },
+        uHorizonColor: { value: new THREE.Color(0x1a314e) },
+        uMoonDir: { value: new THREE.Vector3(0.18, 0.34, 0.92).normalize() },
+        uMoonColor: { value: new THREE.Color(0xc2d8fa) },
         uTime: { value: 0 },
+        uCloudTint: { value: new THREE.Color(0x284361) },
       },
       vertexShader: /* glsl */ `
-        varying vec3 vWorldDir;
+        varying vec3 vLocalDir;
         void main() {
+          vLocalDir = normalize(position);
           vec4 wp = modelMatrix * vec4(position, 1.0);
-          vWorldDir = normalize(wp.xyz);
           gl_Position = projectionMatrix * viewMatrix * wp;
         }
       `,
@@ -62,39 +144,101 @@ export class SceneManager {
         uniform vec3 uHorizonColor;
         uniform vec3 uMoonDir;
         uniform vec3 uMoonColor;
+        uniform vec3 uCloudTint;
         uniform float uTime;
-        varying vec3 vWorldDir;
+        varying vec3 vLocalDir;
 
         float hash(vec2 p) {
-          return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+          return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+        }
+
+        float noise(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          vec2 u = f * f * (3.0 - 2.0 * f);
+          return mix(
+            mix(hash(i), hash(i + vec2(1.0, 0.0)), u.x),
+            mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x),
+            u.y
+          );
+        }
+
+        float fbm(vec2 p) {
+          float v = 0.0;
+          float a = 0.5;
+          mat2 rot = mat2(0.8, 0.6, -0.6, 0.8);
+          for (int i = 0; i < 4; i++) {
+            v += a * noise(p);
+            p = rot * p * 2.04;
+            a *= 0.5;
+          }
+          return v;
         }
 
         void main() {
-          vec3 d = normalize(vWorldDir);
-          float h = clamp(d.y * 1.15 + 0.08, 0.0, 1.0);
-          vec3 col = mix(uHorizonColor, uTopColor, pow(h, 0.65));
+          vec3 d = normalize(vLocalDir);
+          vec3 mDir = normalize(uMoonDir);
+          float elev = max(0.0, d.y);
+          float h = clamp(d.y * 1.15 + 0.06, 0.0, 1.0);
 
-          // Soft atmospheric horizon band glow
-          float band = exp(-abs(d.y - 0.03) * 9.0);
-          col += uHorizonColor * band * 0.45;
+          // Rayleigh atmospheric sky gradient + coastal horizon mist glow
+          vec3 col = mix(uHorizonColor, uTopColor, pow(h, 0.58));
+          float horizonBand = exp(-abs(d.y - 0.025) * 10.5);
+          col += mix(uHorizonColor, uMoonColor, 0.25) * horizonBand * 0.42;
 
-          // Subtle twinkling stars high above
-          if (d.y > 0.08) {
-            vec2 starUv = floor(d.xz / (d.y + 0.25) * 140.0);
-            float n = hash(starUv);
-            if (n > 0.9965) {
-              float tw = 0.65 + 0.35 * sin(uTime * 1.8 + n * 400.0);
-              col += vec3(0.85, 0.91, 1.0) * tw * smoothstep(0.08, 0.45, d.y) * 0.85;
+          // Subtle Milky Way faint nebula band high overhead
+          float mwAxis = abs(d.x * 0.72 + d.z * 0.42 - d.y * 0.55);
+          float mw = exp(-mwAxis * mwAxis * 9.0) * smoothstep(0.14, 0.52, elev);
+          float mwTex = fbm(d.xz / (elev + 0.35) * 3.5);
+          col += vec3(0.09, 0.13, 0.20) * mw * mwTex * 0.55;
+
+          // Anti-aliased crisp circular stars (two scales, subtle color temperature)
+          if (elev > 0.05) {
+            vec2 sp = d.xz / (elev + 0.28) * 95.0;
+            vec2 sid = floor(sp);
+            vec2 sf = fract(sp) - 0.5;
+            float sh = hash(sid);
+            if (sh > 0.986) {
+              vec2 off = vec2(hash(sid + 13.7), hash(sid + 41.3)) - 0.5;
+              float distStar = length(sf - off * 0.55);
+              float core = smoothstep(0.18, 0.02, distStar);
+              float twinkle = 0.72 + 0.28 * sin(uTime * 1.9 + sh * 628.0);
+              vec3 starTint = mix(vec3(0.78, 0.88, 1.0), vec3(1.0, 0.90, 0.76), fract(sh * 91.7));
+              col += starTint * core * twinkle * smoothstep(0.05, 0.36, elev) * 1.1;
             }
           }
 
-          // Crisp moon / dawn disc + atmospheric halo
-          float md = max(dot(d, normalize(uMoonDir)), 0.0);
-          col += uMoonColor * pow(md, 14.0) * 0.36;
-          col += uMoonColor * pow(md, 140.0) * 0.75;
-          col += vec3(1.0, 0.97, 0.92) * smoothstep(0.9985, 0.9994, md) * 1.9;
+          // Drifting layered coastal clouds with moonlit silver-lining Mie scattering!
+          if (elev > 0.015) {
+            vec2 cloudUv = d.xz / (elev + 0.22) * 1.35 + vec2(uTime * 0.008, -uTime * 0.004);
+            float c1 = fbm(cloudUv);
+            float c2 = fbm(cloudUv * 2.15 + vec2(3.1, -1.7));
+            float cloudMask = smoothstep(0.46, 0.80, c1 * 0.72 + c2 * 0.35) * smoothstep(0.015, 0.22, elev) * (1.0 - smoothstep(0.68, 0.98, elev) * 0.45);
+            float mdCloud = max(dot(d, mDir), 0.0);
+            float silverLining = pow(mdCloud, 6.0) * 0.95 + pow(mdCloud, 32.0) * 1.25;
+            vec3 cloudCol = uCloudTint * (0.42 + 0.45 * c2) + uMoonColor * silverLining * (0.35 + 0.65 * (1.0 - c1));
+            col = mix(col, cloudCol, cloudMask * 0.72);
+          }
+
+          // Detailed lunar mare disc + atmospheric corona halo
+          float md = max(dot(d, mDir), 0.0);
+          col += uMoonColor * pow(md, 10.0) * 0.30;
+          col += uMoonColor * pow(md, 90.0) * 0.68;
+          float disc = smoothstep(0.9983, 0.9991, md);
+          if (disc > 0.001) {
+            // Subtle lunar craters/maria variation across the disc
+            vec3 upRef = vec3(0.0, 1.0, 0.0);
+            vec3 rightM = normalize(cross(upRef, mDir));
+            vec3 upM = cross(mDir, rightM);
+            vec2 mUv = vec2(dot(d - mDir, rightM), dot(d - mDir, upM)) * 42.0;
+            float maria = fbm(mUv * 1.4 + 2.3);
+            vec3 moonFace = mix(vec3(0.76, 0.80, 0.86), vec3(1.05, 1.03, 0.98), smoothstep(0.32, 0.68, maria));
+            col = mix(col, moonFace * 1.55, disc);
+          }
 
           gl_FragColor = vec4(col, 1.0);
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
         }
       `,
     });
@@ -103,29 +247,98 @@ export class SceneManager {
   }
 
   _buildLights() {
-    this.hemiLight = new THREE.HemisphereLight(0x3b587d, 0x26211b, 0.95);
+    this.hemiLight = new THREE.HemisphereLight(0x48698f, 0x332b22, 1.05);
     this.scene.add(this.hemiLight);
 
-    // Grazing low-angle directional moonlight for long dramatic micro-shadows!
-    this.moonLight = new THREE.DirectionalLight(0xaec8f0, 2.1);
+    // Grazing low-angle directional moonlight with camera-following tight shadow frustum!
+    this.moonLight = new THREE.DirectionalLight(0xc2d8fa, 2.35);
     this.moonLight.position.set(160, 310, 760);
     this.moonLight.castShadow = true;
-    this.moonLight.shadow.mapSize.set(1024, 1024);
-    this.moonLight.shadow.camera.near = 60;
-    this.moonLight.shadow.camera.far = 2000;
-    const d = 560;
+    this.moonLight.shadow.mapSize.set(2048, 2048);
+    this.moonLight.shadow.camera.near = 40;
+    this.moonLight.shadow.camera.far = 1600;
+    const d = this._shadowFrustum;
     this.moonLight.shadow.camera.left = -d;
     this.moonLight.shadow.camera.right = d;
     this.moonLight.shadow.camera.top = d;
     this.moonLight.shadow.camera.bottom = -d;
-    this.moonLight.shadow.bias = -0.0005;
-    this.moonLight.shadow.normalBias = 0.8;
+    this.moonLight.shadow.bias = -0.0003;
+    this.moonLight.shadow.normalBias = 0.08;
     this.scene.add(this.moonLight);
+    this.scene.add(this.moonLight.target);
 
-    // Subtle cool rim fill from opposite horizon so silhouettes always read clearly (anti-gamma-cheese)
-    this.rimLight = new THREE.DirectionalLight(0x39627e, 0.55);
-    this.rimLight.position.set(-200, 140, -600);
+    // Subtle cool oceanic rim fill from landward horizon so silhouettes never crush to pitch black
+    this.rimLight = new THREE.DirectionalLight(0x487696, 0.58);
+    this.rimLight.position.set(-200, 150, -600);
     this.scene.add(this.rimLight);
+  }
+
+  _buildComposer() {
+    const w = Math.max(1, this.canvas.clientWidth || window.innerWidth);
+    const h = Math.max(1, this.canvas.clientHeight || window.innerHeight);
+    this.composer = new EffectComposer(this.renderer);
+    this.renderPass = new RenderPass(this.scene, this.camera);
+    this.bloomPass = new UnrealBloomPass(new THREE.Vector2(w, h), 0.22, 0.50, 1.15);
+    this.gradePass = new ShaderPass(CINEMATIC_GRADE_SHADER);
+    this.outputPass = new OutputPass();
+
+    this.composer.addPass(this.renderPass);
+    this.composer.addPass(this.bloomPass);
+    this.composer.addPass(this.gradePass);
+    this.composer.addPass(this.outputPass);
+  }
+
+  _rebuildEnvironmentIBL() {
+    // Bake a lightweight procedural coastal sky+sand dome into an HDR PMREM cubemap for realistic wet reflections!
+    try {
+      const envScene = new THREE.Scene();
+      const skyGeo = new THREE.SphereGeometry(60, 24, 16);
+      const b = this.biome;
+      const envMat = new THREE.ShaderMaterial({
+        side: THREE.BackSide,
+        uniforms: {
+          uTop: { value: new THREE.Color(b.skyTop) },
+          uHorizon: { value: new THREE.Color(b.skyHorizon) },
+          uGround: { value: new THREE.Color(b.hemiGround) },
+          uMoonDir: { value: this._moonDir.clone() },
+          uMoonCol: { value: new THREE.Color(b.moonColor) },
+        },
+        vertexShader: /* glsl */ `
+          varying vec3 vDir;
+          void main() {
+            vDir = normalize(position);
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+          }
+        `,
+        fragmentShader: /* glsl */ `
+          uniform vec3 uTop;
+          uniform vec3 uHorizon;
+          uniform vec3 uGround;
+          uniform vec3 uMoonDir;
+          uniform vec3 uMoonCol;
+          varying vec3 vDir;
+          void main() {
+            vec3 d = normalize(vDir);
+            vec3 col = d.y >= 0.0
+              ? mix(uHorizon * 1.2, uTop * 1.4, pow(d.y, 0.55))
+              : mix(uHorizon * 0.55, uGround * 0.85, pow(-d.y, 0.5));
+            float md = max(dot(d, normalize(uMoonDir)), 0.0);
+            col += uMoonCol * (pow(md, 16.0) * 1.2 + pow(md, 120.0) * 4.5);
+            gl_FragColor = vec4(col, 1.0);
+          }
+        `,
+      });
+      envScene.add(new THREE.Mesh(skyGeo, envMat));
+      const nextRT = this._pmrem.fromScene(envScene, 0.035);
+      if (this._envRT) this._envRT.dispose();
+      this._envRT = nextRT;
+      this.scene.environment = nextRT.texture;
+      this.scene.environmentIntensity = 0.88;
+      skyGeo.dispose();
+      envMat.dispose();
+    } catch {
+      // Safe fallback in headless/limited WebGL contexts
+    }
   }
 
   setBiome(biomeId) {
@@ -138,51 +351,79 @@ export class SceneManager {
     this.skyMat.uniforms.uTopColor.value.setHex(b.skyTop);
     this.skyMat.uniforms.uHorizonColor.value.setHex(b.skyHorizon);
     this.skyMat.uniforms.uMoonColor.value.setHex(b.moonColor);
-    const md = new THREE.Vector3(...b.moonDir).normalize();
-    this.skyMat.uniforms.uMoonDir.value.copy(md);
+    this.skyMat.uniforms.uCloudTint.value.setHex(b.skyHorizon).lerp(new THREE.Color(b.moonColor), 0.25);
+
+    this._moonDir.set(...b.moonDir).normalize();
+    this.skyMat.uniforms.uMoonDir.value.copy(this._moonDir);
 
     this.moonLight.color.setHex(b.moonColor);
     this.moonLight.intensity = b.moonIntensity;
-    this.moonLight.position.copy(md).multiplyScalar(900);
+    this.moonLight.position.copy(this._moonDir).multiplyScalar(750);
 
     this.hemiLight.color.setHex(b.hemiSky);
     this.hemiLight.groundColor.setHex(b.hemiGround);
     this.hemiLight.intensity = b.hemiIntensity;
+
+    if (this.gradePass) {
+      if (b.id === 'costa_rica_dawn') this.gradePass.uniforms.uTint.value.set(1.03, 0.99, 0.96);
+      else if (b.id === 'galapagos_dusk') this.gradePass.uniforms.uTint.value.set(1.02, 0.98, 1.01);
+      else this.gradePass.uniforms.uTint.value.set(0.98, 1.0, 1.03);
+    }
+
+    this._rebuildEnvironmentIBL();
   }
 
   setQuality(mode) {
     this.quality = mode;
     const dpr = window.devicePixelRatio || 1;
     if (mode === 'ultra') {
-      this.renderer.setPixelRatio(Math.min(dpr, 1.8));
+      this.renderer.setPixelRatio(Math.min(dpr, 1.65));
       this.renderer.shadowMap.enabled = true;
+      this._shadowFrustum = 210;
       this.moonLight.shadow.mapSize.set(2048, 2048);
+      if (this.bloomPass) this.bloomPass.enabled = true;
     } else if (mode === 'laptop') {
       this.renderer.setPixelRatio(Math.min(dpr, 1.0));
       this.renderer.shadowMap.enabled = false;
+      if (this.bloomPass) this.bloomPass.enabled = false;
     } else {
-      this.renderer.setPixelRatio(Math.min(dpr, 1.5));
+      this.renderer.setPixelRatio(Math.min(dpr, 1.25));
       this.renderer.shadowMap.enabled = true;
-      this.moonLight.shadow.mapSize.set(1024, 1024);
+      this._shadowFrustum = 170;
+      this.moonLight.shadow.mapSize.set(1536, 1536);
+      if (this.bloomPass) this.bloomPass.enabled = true;
+    }
+
+    const d = this._shadowFrustum;
+    this.moonLight.shadow.camera.left = -d;
+    this.moonLight.shadow.camera.right = d;
+    this.moonLight.shadow.camera.top = d;
+    this.moonLight.shadow.camera.bottom = -d;
+    this.moonLight.shadow.camera.updateProjectionMatrix();
+    if (this.moonLight.shadow.map) {
+      this.moonLight.shadow.map.dispose();
+      this.moonLight.shadow.map = null;
     }
     this.resize();
   }
 
   setFov(fov) {
     this.fovBase = Math.max(52, Math.min(92, fov));
+    this.currentFov = this.fovBase;
     this.camera.fov = this.fovBase;
     this.camera.updateProjectionMatrix();
   }
 
   setFogBoost(active, dt) {
-    const target = active ? this.baseFogDensity * 2.15 : this.baseFogDensity;
+    const target = active ? this.baseFogDensity * 2.1 : this.baseFogDensity;
     if (this.scene.fog) {
-      this.scene.fog.density += (target - this.scene.fog.density) * Math.min(1, dt * 1.4);
+      this.scene.fog.density += (target - this.scene.fog.density) * (1 - Math.exp(-1.5 * dt));
     }
   }
 
   addShake(amount) {
-    this.shake = Math.min(4.5, this.shake + amount);
+    // Trauma accumulates cleanly [0..1] and decays quadratically for tactile camera punch
+    this.trauma = Math.min(1.0, this.trauma + amount * 0.28);
   }
 
   resize() {
@@ -192,43 +433,72 @@ export class SceneManager {
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h, false);
+    if (this.composer) {
+      this.composer.setSize(w, h);
+    }
+  }
+
+  _updateShadowAnchor(focusX, focusY, focusZ) {
+    if (!this.renderer.shadowMap.enabled) return;
+    // Texel-snap shadow frustum center to eliminate directional shadow swimming!
+    const texelWorld = (this._shadowFrustum * 2) / 2048;
+    const sx = Math.round(focusX / texelWorld) * texelWorld;
+    const sz = Math.round(focusZ / texelWorld) * texelWorld;
+    this.moonLight.target.position.set(sx, focusY, sz);
+    this.moonLight.target.updateMatrixWorld();
+    this.moonLight.position.set(
+      sx + this._moonDir.x * 650,
+      focusY + this._moonDir.y * 650,
+      sz + this._moonDir.z * 650
+    );
   }
 
   /**
-   * Live 3D Start Menu macro camera: 3 inches above wet moonlit sand, drifting slowly.
+   * Live 3D Start Menu macro camera: low above moonlit sand watching the coastal boil.
    */
-  updateMenuCamera(time, layout) {
+  updateMenuCamera(time, layout, dt = 1 / 60) {
+    const alpha = 1 - Math.exp(-2.4 * dt);
     const tx = Math.sin(time * 0.14) * 95;
     const tz = -155 + Math.cos(time * 0.11) * 45;
-    const ty = getBeachHeight(tx, tz, layout) + 18 + Math.sin(time * 0.25) * 3;
-    this.camPos.lerp(new THREE.Vector3(tx, ty, tz), 0.04);
-    this.camLook.lerp(new THREE.Vector3(Math.sin(time * 0.08) * 50, -4, 340), 0.04);
+    const ty = getBeachHeight(tx, tz, layout) + 17 + Math.sin(time * 0.25) * 2.5;
+    this.camPos.lerp(new THREE.Vector3(tx, ty, tz), alpha);
+    this.camLook.lerp(new THREE.Vector3(Math.sin(time * 0.08) * 50, -3, 340), alpha);
     this.camera.position.copy(this.camPos);
+    this.camera.up.set(0, 1, 0);
     this.camera.lookAt(this.camLook);
+    this.skyMesh.position.copy(this.camera.position);
     this.skyMat.uniforms.uTime.value = time;
+    this.underwaterBlend = 0;
+    this._updateShadowAnchor(tx, ty - 16, tz + 60);
   }
 
   /**
    * Cozy nest lobby camera resting above the upper dune nest peering at gently rocking eggs.
    */
-  updateLobbyCamera(time, nest, layout) {
+  updateLobbyCamera(time, nest, layout, dt = 1 / 60) {
+    const alpha = 1 - Math.exp(-3.5 * dt);
     const nx = nest ? nest.x : -115;
     const nz = nest ? nest.z : WORLD.NEST_Z;
     const ny = layout ? getBeachHeight(nx, nz, layout) : 34;
     const camX = nx + Math.sin(time * 0.22) * 32;
-    const camZ = nz - 58;
+    const camZ = nz - 54;
     const groundAtCam = layout ? getBeachHeight(camX, camZ, layout) : ny;
-    const targetPos = new THREE.Vector3(camX, Math.max(ny + 20, groundAtCam + 16), camZ);
-    const targetLook = new THREE.Vector3(nx, ny + 4.5, nz + 18);
-    this.camPos.lerp(targetPos, 0.06);
-    this.camLook.lerp(targetLook, 0.06);
+    const targetPos = new THREE.Vector3(camX, Math.max(ny + 18, groundAtCam + 14), camZ);
+    const targetLook = new THREE.Vector3(nx, ny + 3.5, nz + 14);
+    this.camPos.lerp(targetPos, alpha);
+    this.camLook.lerp(targetLook, alpha);
     this.camera.position.copy(this.camPos);
+    this.camera.up.set(0, 1, 0);
     this.camera.lookAt(this.camLook);
+    this.skyMesh.position.copy(this.camera.position);
     this.skyMat.uniforms.uTime.value = time;
+    this.underwaterBlend = 0;
+    this._updateShadowAnchor(nx, ny, nz);
   }
 
   /**
-   * Horizon-locked critically damped follow camera (Z-roll = 0° ALWAYS — zero nausea!).
+   * Horizon-locked critically damped follow camera with dynamic FOV, trauma² shake,
+   * smooth 1.15s egg-emergence pull-out, and underwater dive support.
    */
   updateGameplayCamera({
     dt,
@@ -241,92 +511,173 @@ export class SceneManager {
     spectating,
     spectatorTarget,
   }) {
+    const safeDt = Math.min(0.08, Math.max(0.001, dt || 1 / 60));
     this.skyMat.uniforms.uTime.value = time;
-    this.shake = Math.max(0, this.shake - dt * 9.0);
-    const jx = this.shake > 0.01 ? (Math.random() - 0.5) * this.shake : 0;
-    const jy = this.shake > 0.01 ? (Math.random() - 0.5) * this.shake : 0;
+
+    // Smooth trauma² camera impulse shake
+    this.trauma = Math.max(0, this.trauma - safeDt * 1.9);
+    const shakeMag = this.trauma * this.trauma * 2.4;
+    const jx = shakeMag > 0.005 ? Math.sin(time * 53.1) * shakeMag : 0;
+    const jy = shakeMag > 0.005 ? Math.cos(time * 67.3) * shakeMag * 0.85 : 0;
 
     if (spectating && spectatorTarget) {
+      const aPos = 1 - Math.exp(-4.5 * safeDt);
+      const aLook = 1 - Math.exp(-7.0 * safeDt);
       const targetPos = new THREE.Vector3(
         spectatorTarget.x - Math.sin(yaw) * 65,
         spectatorTarget.y + 42,
         spectatorTarget.z - Math.cos(yaw) * 65
       );
-      this.camPos.lerp(targetPos, Math.min(1, dt * 4));
-      this.camLook.lerp(new THREE.Vector3(spectatorTarget.x, spectatorTarget.y + 4, spectatorTarget.z), Math.min(1, dt * 6));
+      this.camPos.lerp(targetPos, aPos);
+      this.camLook.lerp(new THREE.Vector3(spectatorTarget.x, spectatorTarget.y + 4, spectatorTarget.z), aLook);
       this.camera.position.copy(this.camPos);
+      this.camera.up.set(0, 1, 0);
       this.camera.lookAt(this.camLook);
+      this.skyMesh.position.copy(this.camera.position);
+      this.underwaterBlend += (0 - this.underwaterBlend) * (1 - Math.exp(-6 * safeDt));
+      this._updateShadowAnchor(spectatorTarget.x, spectatorTarget.y, spectatorTarget.z);
       return;
     }
+
+    // Track cinematic egg-to-gameplay emergence blend (0 = inside egg, 1 = third-person follow)
+    if (eggMode) {
+      this._hatchBlend = 0;
+      this._wasEggMode = true;
+    } else if (this._wasEggMode) {
+      this._hatchBlend = Math.min(1, this._hatchBlend + safeDt / 1.15);
+      if (this._hatchBlend >= 1) this._wasEggMode = false;
+    }
+
+    // First-person subterranean egg camera coordinates (strictly above terrain surface so never clips under sand!)
+    const eggPosX = actor.x;
+    const eggPosZ = actor.z - 0.8;
+    const eggGroundY = layout ? getBeachHeight(eggPosX, eggPosZ, layout) : actor.y;
+    const eggPosY = Math.max(actor.y + 3.4, eggGroundY + 3.6);
+    const eggLookX = actor.x + Math.sin(yaw) * 32;
+    const eggLookY = eggPosY + 2.2 + Math.sin(time * 2.2) * 0.25;
+    const eggLookZ = actor.z + Math.cos(yaw) * 32;
 
     if (eggMode) {
-      // First-person inside translucent egg peering out through cracked shell slit toward moonlight!
-      const pos = new THREE.Vector3(actor.x, actor.y + 2.6, actor.z - 1.5);
-      const look = new THREE.Vector3(
-        actor.x + Math.sin(yaw) * 28,
-        actor.y + 7.5 + Math.sin(time * 2.1) * 0.4,
-        actor.z + Math.cos(yaw) * 28
-      );
-      this.camPos.lerp(pos, Math.min(1, dt * 8));
-      this.camLook.lerp(look, Math.min(1, dt * 8));
+      const a = 1 - Math.exp(-10 * safeDt);
+      this.camPos.lerp(new THREE.Vector3(eggPosX, eggPosY, eggPosZ), a);
+      this.camLook.lerp(new THREE.Vector3(eggLookX, eggLookY, eggLookZ), a);
       this.camera.position.set(this.camPos.x + jx, this.camPos.y + jy, this.camPos.z);
+      this.camera.up.set(0, 1, 0);
       this.camera.lookAt(this.camLook);
+      this.skyMesh.position.copy(this.camera.position);
+      this.underwaterBlend = 0;
+      this._updateShadowAnchor(actor.x, actor.y, actor.z);
       return;
     }
 
-    let dist = 24;
-    let height = 10.5;
+    // Dynamic FOV kick for sprinting, swimming, seagull stoop-dive, and shark lunge!
+    const isSprinting = actor.role === 'turtle' && (actor.state === TURTLE_STATE.SPRINT || actor.state === TURTLE_STATE.SWIM);
+    const isDivingTurtle = actor.role === 'turtle' && actor.state === TURTLE_STATE.DIVE;
+    const isDivingGull = actor.role === 'seagull' && actor.diving;
+    const targetFov = this.fovBase + (isDivingGull ? 11 : isSprinting ? 6.5 : isDivingTurtle ? 4.5 : 0);
+    if (Math.abs(targetFov - this.currentFov) > 0.04) {
+      this.currentFov += (targetFov - this.currentFov) * (1 - Math.exp(-5.5 * safeDt));
+      this.camera.fov = this.currentFov;
+      this.camera.updateProjectionMatrix();
+    }
+
+    let dist = 21.5;
+    let height = 9.2;
     let lookAhead = 34;
 
     if (actor.role === 'seagull') {
-      dist = 52;
-      height = 24;
-      lookAhead = 90;
+      dist = actor.diving ? 44 : 52;
+      height = actor.diving ? 17 : 23;
+      lookAhead = 95;
     } else if (actor.role === 'crab') {
-      dist = actor.burrowed ? 12 : 28;
-      height = actor.burrowed ? 6.5 : 13;
+      dist = actor.burrowed ? 13 : 27;
+      height = actor.burrowed ? 6.8 : 12.5;
       lookAhead = 46;
     } else if (actor.role === 'raccoon') {
-      dist = 42;
-      height = 20;
+      dist = 40;
+      height = 18.5;
       lookAhead = 56;
     } else if (actor.role === 'shark') {
-      dist = 56;
-      height = 26;
+      dist = 52;
+      height = 24;
       lookAhead = 76;
     }
 
-    const bob =
-      actor.role === 'turtle'
-        ? Math.sin(time * 7.5) * 0.35 * this.cameraBob * (actor.state === 1 || actor.state === 3 ? 1 : 0.15)
-        : 0;
+    const movingTurtle =
+      actor.role === 'turtle' &&
+      (actor.state === TURTLE_STATE.CRAWL || actor.state === TURTLE_STATE.SPRINT || actor.state === TURTLE_STATE.CLIMB);
+    const gaitPh = actor.gaitPhase ?? time * 7.5;
+    const bobAmp = movingTurtle ? (actor.state === TURTLE_STATE.SPRINT ? 0.42 : 0.26) : 0.04;
+    const bob = actor.role === 'turtle' ? Math.sin(gaitPh * 2.0) * bobAmp * this.cameraBob : 0;
 
     const desiredX = actor.x - Math.sin(yaw) * Math.cos(pitch * 0.5) * dist;
     const desiredZ = actor.z - Math.cos(yaw) * Math.cos(pitch * 0.5) * dist;
     const rawY = actor.y + height - Math.sin(pitch) * dist * 0.65 + bob;
-    // Hard terrain clearance clamp so micro-ground camera NEVER slices under sand ripples!
-    const minTerrainY = getBeachHeight(desiredX, desiredZ, layout) + (actor.role === 'turtle' ? 4.2 : 5.5);
-    const desiredY = Math.max(rawY, minTerrainY);
 
-    const smooth = Math.min(1, dt * 10);
-    this.camPos.x += (desiredX - this.camPos.x) * smooth;
-    this.camPos.y += (desiredY - this.camPos.y) * smooth;
-    this.camPos.z += (desiredZ - this.camPos.z) * smooth;
+    // Terrain clearance check (3-point ray check prevents clipping into steep footprint rims when flipped!)
+    const groundAtCam = getBeachHeight(desiredX, desiredZ, layout);
+    const clearance = isDivingTurtle ? 2.4 : actor.role === 'turtle' ? 5.2 : 6.0;
+    let desiredY = Math.max(rawY, groundAtCam + clearance);
+
+    if (!isDivingTurtle && actor.role !== 'seagull') {
+      for (const frac of [0.35, 0.68]) {
+        const mx = actor.x + (desiredX - actor.x) * frac;
+        const mz = actor.z + (desiredZ - actor.z) * frac;
+        const mGround = getBeachHeight(mx, mz, layout) + 3.6;
+        const mCamY = actor.y + 3.0 + (desiredY - (actor.y + 3.0)) * frac;
+        if (mCamY < mGround) {
+          desiredY += (mGround - mCamY) * 1.45;
+        }
+      }
+    }
+
+    // Smooth cinematic ease-out from inside cracked eggshell into follow camera!
+    const hatchEase = this._hatchBlend * this._hatchBlend * (3 - 2 * this._hatchBlend);
+    const targetPosX = eggPosX + (desiredX - eggPosX) * hatchEase;
+    const targetPosY = eggPosY + (desiredY - eggPosY) * hatchEase;
+    const targetPosZ = eggPosZ + (desiredZ - eggPosZ) * hatchEase;
 
     const lx = actor.x + Math.sin(yaw) * lookAhead;
-    const ly = actor.y + (actor.role === 'seagull' ? -18 + pitch * 55 : 2.5 - pitch * 18);
+    // Fixed consistent pitch sign for ALL roles including Seagull (no inverted vertical look!)
+    const ly = actor.y + (actor.role === 'seagull' ? -14 - pitch * 58 : 2.6 - pitch * 18);
     const lz = actor.z + Math.cos(yaw) * lookAhead;
-    this.camLook.x += (lx - this.camLook.x) * smooth;
-    this.camLook.y += (ly - this.camLook.y) * smooth;
-    this.camLook.z += (lz - this.camLook.z) * smooth;
+    const targetLookX = eggLookX + (lx - eggLookX) * hatchEase;
+    const targetLookY = eggLookY + (ly - eggLookY) * hatchEase;
+    const targetLookZ = eggLookZ + (lz - eggLookZ) * hatchEase;
+
+    // Critically-damped exponential smoothing (softer camPos than camLook for weighted feel)
+    const aPos = 1 - Math.exp(-9.5 * safeDt);
+    const aLook = 1 - Math.exp(-13.5 * safeDt);
+    this.camPos.x += (targetPosX - this.camPos.x) * aPos;
+    this.camPos.y += (targetPosY - this.camPos.y) * aPos;
+    this.camPos.z += (targetPosZ - this.camPos.z) * aPos;
+
+    this.camLook.x += (targetLookX - this.camLook.x) * aLook;
+    this.camLook.y += (targetLookY - this.camLook.y) * aLook;
+    this.camLook.z += (targetLookZ - this.camLook.z) * aLook;
 
     this.camera.position.set(this.camPos.x + jx, this.camPos.y + jy, this.camPos.z);
-    // Keep camera up-vector strictly world Y (horizon locked — zero barrel-roll nausea!)
     this.camera.up.set(0, 1, 0);
     this.camera.lookAt(this.camLook);
+    this.skyMesh.position.copy(this.camera.position);
+
+    // Underwater refraction shader blend when turtle dives beneath surf
+    const waterAtCam = getWaterHeight(this.camPos.x, this.camPos.z, time, layout);
+    const targetUW = isDivingTurtle || this.camPos.y < waterAtCam - 0.5 ? 1.0 : 0.0;
+    this.underwaterBlend += (targetUW - this.underwaterBlend) * (1 - Math.exp(-7.0 * safeDt));
+
+    this._updateShadowAnchor(actor.x, actor.y, actor.z + (actor.role === 'turtle' ? 24 : 0));
   }
 
-  render() {
-    this.renderer.render(this.scene, this.camera);
+  render(time = 0) {
+    if (this.gradePass) {
+      this.gradePass.uniforms.uTime.value = time;
+      this.gradePass.uniforms.uUnderwater.value = this.underwaterBlend;
+    }
+    if (this.composer && this.quality !== 'laptop') {
+      this.composer.render();
+    } else {
+      this.renderer.render(this.scene, this.camera);
+    }
   }
 }

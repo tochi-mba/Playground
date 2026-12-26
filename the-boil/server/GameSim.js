@@ -9,14 +9,16 @@ import {
   MAX_REWIND_MS,
   BALANCE,
   ACTS,
-  PREDATOR_ROLES,
 } from '../shared/constants.js';
 import {
   createRng,
   clamp,
   generateBeachLayout,
   getBeachHeight,
+  getBeachNormal,
+  getWaterHeight,
   getWaveState,
+  getSurfaceType,
   isInsideSeaweed,
   isInsideSeaOats,
   isInsideFootprint,
@@ -58,9 +60,9 @@ export class GameSim {
     this.histX = Array.from({ length: HISTORY_TICKS }, () => new Float32Array(this.totalTurtles));
     this.histZ = Array.from({ length: HISTORY_TICKS }, () => new Float32Array(this.totalTurtles));
 
-    // Rolling slice cursor
+    // Rolling slice cursor (7 integers per entry: id, x*10, z*10, yaw*100, state, wet*100, y*10)
     this.sliceCursor = 0;
-    this.sliceBuf = new Float32Array(BALANCE.ROLLING_SLICE_PER_TICK * 6);
+    this.sliceStride = 7;
 
     // Match clock & AI Director state
     this.running = false;
@@ -82,6 +84,7 @@ export class GameSim {
     this.lastRealTs = Date.now();
     this.aiEscaped = 0;
     this.aiDead = 0;
+    this._tmpNorm = { x: 0, y: 1, z: 0 };
 
     // Snoozing Sea Lion / Monk Seal giant
     this.seaLion = {
@@ -98,11 +101,104 @@ export class GameSim {
     this._initEntities();
   }
 
+  _createActor(id, name, role, opts = {}) {
+    const isTurtle = role === ROLES.TURTLE;
+    return {
+      id,
+      name: name || 'Hatchling',
+      role,
+      originalRole: opts.originalRole || role,
+      shellTint: opts.shellTint || 'olive',
+      audioMode: opts.audioMode || 'headphones',
+      cluster: opts.cluster || 'A',
+      turtleId: opts.turtleId ?? -1,
+      x: opts.x ?? 0,
+      y: opts.y ?? 0,
+      z: opts.z ?? 0,
+      vx: 0,
+      vy: 0,
+      vz: 0,
+      yaw: opts.yaw ?? 0,
+      pitch: 0,
+      roll: 0,
+      gaitPhase: this.rng() * Math.PI * 2,
+      surface: 'dry_sand',
+      state: opts.state ?? (isTurtle ? TURTLE_STATE.EGG : 0),
+      eggProgress: opts.eggProgress ?? 0,
+      stamina: 100,
+      sprintExhausted: false,
+      hydration: 100,
+      diveOxygen: BALANCE.MAX_DIVE_SEC,
+      grabImmunity: opts.grabImmunity ?? 0,
+      selfRightProg: 0,
+      carryStruggle: 0,
+      lastCloseCallSec: -10,
+      lastChirpSec: -10,
+      lastWaveTumbleSec: -10,
+      facecampTimer: 0,
+      campTimer: 0,
+      afkTimer: 0,
+      disconnected: false,
+      dead: Boolean(opts.dead),
+      survived: false,
+      isSpectating: Boolean(opts.isSpectating),
+      spiritCooldown: 0,
+      // Predator state
+      bellyPips: 0,
+      bellyDecayTimer: 0,
+      eatLockTimer: 0,
+      stuffedTimer: 0,
+      abilityCooldown: 0,
+      grabCooldown: 0,
+      carryingId: -1,
+      carryingIsHuman: false,
+      carryTimer: 0,
+      diving: false,
+      diveTimer: 0,
+      diveLockYaw: 0,
+      burrowed: false,
+      wetFeathersTimer: 0,
+      voiceLevel: 0,
+      voiceSnr: 0,
+      // Live input snapshot (always fully initialized — zero NaN!)
+      input: {
+        moveX: 0,
+        moveZ: 0,
+        yaw: opts.yaw ?? 0,
+        pitch: 0,
+        sprint: false,
+        blend: false,
+        tuck: false,
+        dive: false,
+        interact: false,
+        attack: false,
+        ability: false,
+        hatchTap: false,
+        rockSide: 0,
+        seq: 0,
+      },
+      // Nature documentary stats
+      stats: {
+        aiEaten: 0,
+        humanCatches: 0,
+        friendsFlipped: 0,
+        noiseAlerts: 0,
+        peakSnr: 0,
+        closeCalls: 0,
+        wavesDucked: 0,
+        timeInFootprints: 0,
+        survived: false,
+        caughtAtSec: -1,
+        lastAlertSec: -10,
+      },
+    };
+  }
+
   _initEntities() {
     const playerList = Array.from(this.room.players.values());
     const humanTurtles = playerList.filter((p) => p.assignedRole === ROLES.TURTLE);
 
-    // Shuffle human hatchling IDs uniformly across the entire 0..totalTurtles-1 pool (anti-ESP!)
+    // Shuffle human hatchling IDs uniformly across 0..totalTurtles-1 (anti-ESP!)
     const chosenIds = [];
     const usedIds = new Set();
     while (chosenIds.length < humanTurtles.length && chosenIds.length < this.totalTurtles) {
@@ -115,91 +211,16 @@ export class GameSim {
 
     this.swarm.init(this.totalTurtles, this.seed, this.layout, chosenIds);
 
-    // Place human hatchlings together inside the central nest clutches so proximity chat works right away!
     const homeNest = this.layout.nests[1] || this.layout.nests[0];
     let hIdx = 0;
     for (const p of playerList) {
       const role = p.assignedRole;
       const isTurtle = role === ROLES.TURTLE;
-      const actor = {
-        id: p.id,
-        name: p.name,
-        role,
-        originalRole: role,
+      const actor = this._createActor(p.id, p.name, role, {
         shellTint: p.shellTint,
-        audioMode: p.audioMode || 'headphones',
-        cluster: p.cluster || 'A',
-        turtleId: -1,
-        x: 0,
-        y: 0,
-        z: 0,
-        vx: 0,
-        vy: 0,
-        vz: 0,
-        yaw: 0,
-        pitch: 0,
-        state: isTurtle ? TURTLE_STATE.EGG : 0,
-        eggProgress: 0,
-        stamina: 100,
-        hydration: 100,
-        diveOxygen: BALANCE.MAX_DIVE_SEC,
-        grabImmunity: 0,
-        selfRightProg: 0,
-        facecampTimer: 0,
-        campTimer: 0,
-        afkTimer: 0,
-        disconnected: false,
-        dead: false,
-        survived: false,
-        isSpectating: false,
-        spiritCooldown: 0,
-        // Predator state
-        bellyPips: 0,
-        bellyDecayTimer: 0,
-        eatLockTimer: 0,
-        stuffedTimer: 0,
-        abilityCooldown: 0,
-        grabCooldown: 0,
-        carryingId: -1,
-        carryingIsHuman: false,
-        carryTimer: 0,
-        diving: false,
-        diveTimer: 0,
-        diveLockYaw: 0,
-        burrowed: false,
-        wetFeathersTimer: 0,
-        voiceLevel: 0,
-        voiceSnr: 0,
-        // Live input snapshot
-        input: {
-          moveX: 0,
-          moveZ: 0,
-          yaw: 0,
-          pitch: 0,
-          sprint: false,
-          blend: false,
-          tuck: false,
-          dive: false,
-          interact: false,
-          attack: false,
-          ability: false,
-          hatchTap: false,
-          rockSide: 0,
-        },
-        // Nature documentary stats
-        stats: {
-          aiEaten: 0,
-          humanCatches: 0,
-          friendsFlipped: 0,
-          noiseAlerts: 0,
-          peakSnr: 0,
-          closeCalls: 0,
-          timeInFootprints: 0,
-          survived: false,
-          caughtAtSec: -1,
-          lastAlertSec: -10,
-        },
-      };
+        audioMode: p.audioMode,
+        cluster: p.cluster,
+      });
 
       if (isTurtle) {
         const tid = chosenIds[hIdx++];
@@ -209,7 +230,7 @@ export class GameSim {
         const r = Math.min(18, 6 + hIdx * 4);
         actor.x = homeNest.x + Math.cos(angle) * r;
         actor.z = homeNest.z + Math.sin(angle) * r;
-        actor.y = getBeachHeight(actor.x, actor.z, this.layout) + 0.8;
+        actor.y = getBeachHeight(actor.x, actor.z, this.layout) + 0.38;
         actor.yaw = 0;
         actor.state = TURTLE_STATE.EGG;
         this.swarm.x[tid] = actor.x;
@@ -223,14 +244,17 @@ export class GameSim {
       this.players.set(p.id, actor);
     }
 
-    // Spawn AI predators so beach stays thrilling even in Solo / 2-player lobbies!
     this._spawnAiPredators(playerList);
     this._recordHistory();
   }
 
   _spawnPredatorActor(actor, role) {
     actor.role = role;
+    actor.vx = 0;
+    actor.vy = 0;
+    actor.vz = 0;
     actor.diving = false;
+    actor.diveTimer = 0;
     actor.burrowed = false;
     actor.carryingId = -1;
     actor.carryingIsHuman = false;
@@ -238,24 +262,25 @@ export class GameSim {
     actor.eatLockTimer = 0;
     actor.stuffedTimer = 0;
     actor.bellyPips = 0;
+    actor.bellyDecayTimer = 0;
     if (role === ROLES.SEAGULL) {
       actor.x = -240 + this.rng() * 480;
       actor.z = -180 + this.rng() * 260;
-      actor.y = 140;
+      actor.y = 135;
       actor.yaw = 0.5;
     } else if (role === ROLES.CRAB) {
       const burrow = this.layout.burrows[Math.floor(this.rng() * this.layout.burrows.length)];
       actor.x = burrow.x;
       actor.z = burrow.z;
-      actor.y = getBeachHeight(actor.x, actor.z, this.layout) + 1.8;
+      actor.y = getBeachHeight(actor.x, actor.z, this.layout) + 0.5;
     } else if (role === ROLES.RACCOON) {
       actor.x = -300 + this.rng() * 600;
       actor.z = -240;
-      actor.y = getBeachHeight(actor.x, actor.z, this.layout) + 4.0;
+      actor.y = getBeachHeight(actor.x, actor.z, this.layout) + 0.6;
     } else if (role === ROLES.SHARK) {
       actor.x = -260 + this.rng() * 520;
-      actor.z = 320;
-      actor.y = -5.5;
+      actor.z = 330;
+      actor.y = getWaterHeight(actor.x, actor.z, this.matchTime, this.layout) - 3.2;
     }
   }
 
@@ -278,31 +303,31 @@ export class GameSim {
           id: `ai_${s.role}_${idx++}`,
           role: s.role,
           x: -360 + this.rng() * 720,
-          y: s.role === ROLES.SEAGULL ? 130 + this.rng() * 45 : 0,
-          z: s.role === ROLES.SHARK ? 290 + this.rng() * 140 : -180 + this.rng() * 340,
+          y: s.role === ROLES.SEAGULL ? 130 + this.rng() * 40 : 0,
+          z: s.role === ROLES.SHARK ? 300 + this.rng() * 140 : -180 + this.rng() * 340,
+          vx: 0,
+          vz: 0,
           yaw: this.rng() * Math.PI * 2,
           pitch: 0,
-          state: 'patrol',
-          timer: 1.5 + this.rng() * 4,
+          state: 'patrol', // patrol | telegraph | dive | lunge | retreat
+          timer: 1.5 + this.rng() * 3.5,
           targetX: 0,
           targetZ: 0,
-          diveStartX: 0,
-          diveStartZ: 0,
-          diveStartY: 140,
           eatLock: 0,
           orbitAngle: this.rng() * Math.PI * 2,
           orbitDir: this.rng() < 0.5 ? 1 : -1,
           homeBurrow: this.layout.burrows[idx % this.layout.burrows.length],
+          patrolDir: this.rng() < 0.5 ? 1 : -1,
         };
         if (s.role === ROLES.CRAB) {
           ai.x = ai.homeBurrow.x + (this.rng() - 0.5) * 40;
           ai.z = ai.homeBurrow.z + (this.rng() - 0.5) * 40;
-          ai.y = getBeachHeight(ai.x, ai.z, this.layout) + 1.8;
+          ai.y = getBeachHeight(ai.x, ai.z, this.layout) + 0.5;
         } else if (s.role === ROLES.RACCOON) {
           ai.z = -240 + this.rng() * 90;
-          ai.y = getBeachHeight(ai.x, ai.z, this.layout) + 4.0;
+          ai.y = getBeachHeight(ai.x, ai.z, this.layout) + 0.6;
         } else if (s.role === ROLES.SHARK) {
-          ai.y = -4.5;
+          ai.y = getWaterHeight(ai.x, ai.z, 0, this.layout) - 3.2;
         }
         this.aiPredators.push(ai);
       }
@@ -314,15 +339,14 @@ export class GameSim {
     this.running = true;
     this.lastRealTs = Date.now();
     this.timerHandle = setInterval(() => this._fixedTick(), Math.round(1000 / TICK_RATE));
-    // Role-specific opening banners sent shortly after match_started renders
     setTimeout(() => {
       if (!this.running || this.ended) return;
       for (const a of this.players.values()) {
         let text = 'ACT I · THE BOIL — Break out of your egg & reach the Sargassum raft!';
-        if (a.role === ROLES.SEAGULL) text = 'ACT I · THE BOIL — Circle the dunes & watch for turtles breaking rhythm!';
-        else if (a.role === ROLES.CRAB) text = 'ACT I · THE BOIL — Burrow near dry trails & ambush loud hatchlings!';
-        else if (a.role === ROLES.RACCOON) text = 'ACT I · THE BOIL — Flip seaweed cover & listen for panicked voices!';
-        else if (a.role === ROLES.SHARK) text = 'ACT I · THE BOIL — Patrol the shorebreak for the first swimmers!';
+        if (a.role === ROLES.SEAGULL) text = 'ACT I · THE BOIL — Circle the dunes & hold LMB to stoop-dive on stragglers!';
+        else if (a.role === ROLES.CRAB) text = 'ACT I · THE BOIL — Burrow near dry trails [Q/RMB] & ambush loud hatchlings!';
+        else if (a.role === ROLES.RACCOON) text = 'ACT I · THE BOIL — Flush seaweed & flip lanterns [E] to scatter the boil!';
+        else if (a.role === ROLES.SHARK) text = 'ACT I · THE BOIL — Patrol the breaking surf for the first swimmers!';
         this.io.to(a.id).emit('director_banner', { text, duration: 5.0 });
       }
     }, 80);
@@ -342,12 +366,25 @@ export class GameSim {
     this.io.to(this.room.code).emit('director_banner', { text, duration });
   }
 
+  /**
+   * Anti-ESP helper: emits a privacy-safe event (full actorId to turtle teammates,
+   * anonymized coordinates only to predators so human identities never leak!).
+   */
+  _emitSafeGameEvent(fullEvent, anonymizedEvent = null) {
+    for (const p of this.players.values()) {
+      if (p.role === ROLES.TURTLE || !anonymizedEvent) {
+        this.io.to(p.id).emit('game_event', fullEvent);
+      } else {
+        this.io.to(p.id).emit('game_event', anonymizedEvent);
+      }
+    }
+  }
+
   getJoinSnapshot(socketId) {
     const actor = this.players.get(socketId);
     const isPredator = actor && actor.role !== ROLES.TURTLE;
     const isTurtle = actor && actor.role === ROLES.TURTLE;
 
-    // Initial full turtle position snapshot — NEVER exposes which IDs are human!
     const initX = new Float32Array(this.swarm.count);
     const initZ = new Float32Array(this.swarm.count);
     const initYaw = new Float32Array(this.swarm.count);
@@ -375,7 +412,6 @@ export class GameSim {
       myTurtleId: isTurtle ? actor.turtleId : -1,
       mySpawn: actor ? { x: actor.x, y: actor.y, z: actor.z, yaw: actor.yaw } : { x: 0, y: 40, z: -380, yaw: 0 },
       isPredator,
-      // Keep turtles blind to enemy IDs and predators blind to human turtle IDs!
       friends: isTurtle && this.settings.friendTags !== 'off'
         ? Array.from(this.players.values())
             .filter((p) => p.role === ROLES.TURTLE && p.id !== socketId)
@@ -408,6 +444,8 @@ export class GameSim {
     a.input.ability = Boolean(inp.ability);
     a.input.hatchTap = Boolean(inp.hatchTap);
     a.input.rockSide = clamp(Number(inp.rockSide) || 0, -1, 1);
+    if (Number.isFinite(inp.seq)) a.input.seq = inp.seq;
+
     if (
       Math.abs(a.input.moveX) > 0.05 ||
       Math.abs(a.input.moveZ) > 0.05 ||
@@ -421,22 +459,60 @@ export class GameSim {
     }
   }
 
+  _completeHatch(a) {
+    a.eggProgress = 1;
+    a.state = TURTLE_STATE.CRAWL;
+    if (a.turtleId >= 0) this.swarm.state[a.turtleId] = TURTLE_STATE.CRAWL;
+    this._emitSafeGameEvent(
+      { type: 'hatched', actorId: a.id, x: a.x, z: a.z },
+      { type: 'hatched', x: a.x, z: a.z }
+    );
+  }
+
+  _tryEscapeCarry(victim) {
+    victim.carryStruggle = Math.min(1, victim.carryStruggle + 1 / BALANCE.CARRY_STRUGGLE_TAPS);
+    if (victim.carryStruggle >= 1) {
+      for (const pred of this.players.values()) {
+        if (pred.carryingId === victim.turtleId) {
+          pred.carryingId = -1;
+          pred.carryingIsHuman = false;
+          pred.carryTimer = 0;
+          pred.eatLockTimer = 1.8;
+          break;
+        }
+      }
+      victim.state = TURTLE_STATE.CRAWL;
+      victim.carryStruggle = 0;
+      victim.grabImmunity = 2.4;
+      victim.y = getBeachHeight(victim.x, victim.z, this.layout) + 0.4;
+      if (victim.turtleId >= 0) this.swarm.state[victim.turtleId] = TURTLE_STATE.CRAWL;
+      this._emitSafeGameEvent(
+        { type: 'carry_escaped', victimId: victim.id, x: victim.x, z: victim.z },
+        { type: 'carry_escaped', x: victim.x, z: victim.z }
+      );
+    }
+  }
+
   handleAction(socketId, payload = {}) {
     const a = this.players.get(socketId);
     if (!a || this.ended) return;
 
-    if (payload.type === 'hatch_tap' && a.state === TURTLE_STATE.EGG) {
-      a.eggProgress = Math.min(1, a.eggProgress + 0.22);
-      a.afkTimer = 0;
-      if (a.eggProgress >= 1) {
-        a.state = TURTLE_STATE.CRAWL;
-        if (a.turtleId >= 0) this.swarm.state[a.turtleId] = TURTLE_STATE.CRAWL;
-        this.io.to(this.room.code).emit('game_event', {
-          type: 'hatched',
-          actorId: a.id,
-          x: a.x,
-          z: a.z,
-        });
+    if (payload.type === 'hatch_tap') {
+      if (a.state === TURTLE_STATE.EGG) {
+        a.eggProgress = Math.min(1, a.eggProgress + 0.22);
+        a.afkTimer = 0;
+        if (a.eggProgress >= 1) this._completeHatch(a);
+        return;
+      }
+      // Pressing Space / tapping while carried builds escape struggle!
+      if (a.role === ROLES.TURTLE && a.state === TURTLE_STATE.CARRIED) {
+        this._tryEscapeCarry(a);
+        return;
+      }
+      // Pressing Space while flipped accelerates self-righting!
+      if (a.role === ROLES.TURTLE && a.state === TURTLE_STATE.FLIPPED) {
+        a.selfRightProg += 0.26;
+        return;
       }
       return;
     }
@@ -444,7 +520,7 @@ export class GameSim {
     if (payload.type === 'chirp') {
       const chirpId = clamp(Number(payload.chirpId) || 1, 1, 4);
       const loud = Boolean(payload.loud);
-      // Dead / Ocean Spirit can emit subtle decoy chirps on 15s cooldown!
+
       if (a.dead || a.isSpectating) {
         if (a.spiritCooldown > 0) return;
         a.spiritCooldown = 15;
@@ -457,30 +533,24 @@ export class GameSim {
         return;
       }
 
+      // Rate limit living chirps to prevent packet/ripple spam
+      if (this.matchTime - a.lastChirpSec < 0.85) return;
+      a.lastChirpSec = this.matchTime;
+
       if (a.role === ROLES.TURTLE && a.state === TURTLE_STATE.EGG) {
-        // Real turtle embryos chirp inside the nest to coordinate hatching!
-        a.eggProgress = Math.min(1, a.eggProgress + 0.14);
-        if (a.eggProgress >= 1) {
-          a.state = TURTLE_STATE.CRAWL;
-          if (a.turtleId >= 0) this.swarm.state[a.turtleId] = TURTLE_STATE.CRAWL;
-        }
+        a.eggProgress = Math.min(1, a.eggProgress + 0.16);
+        if (a.eggProgress >= 1) this._completeHatch(a);
       }
 
       const radius = loud ? BALANCE.VOICE_SHOUT_RADIUS : BALANCE.VOICE_WHISPER_RADIUS;
       this.noiseRipples.push({ x: a.x, z: a.z, radius, life: 1.4, loud, kind: 'chirp' });
-      this.io.to(this.room.code).emit('game_event', {
-        type: 'chirp',
-        actorId: a.id,
-        chirpId,
-        loud,
-        x: a.x,
-        y: a.y,
-        z: a.z,
-        radius,
-      });
+      this._emitSafeGameEvent(
+        { type: 'chirp', actorId: a.id, chirpId, loud, x: a.x, y: a.y, z: a.z, radius },
+        { type: 'chirp', chirpId, loud, x: a.x, y: a.y, z: a.z, radius }
+      );
       if (loud) {
         this._checkWakeSeaLion(a.x, a.z, 260);
-        if (this.matchTime - a.stats.lastAlertSec > 3) {
+        if (a.role === ROLES.TURTLE && this.matchTime - a.stats.lastAlertSec > 3) {
           a.stats.noiseAlerts++;
           a.stats.lastAlertSec = this.matchTime;
         }
@@ -519,28 +589,25 @@ export class GameSim {
     }
   }
 
-  reportVoiceActivity(socketId, { level, snrDb, flatlineSec }) {
+  reportVoiceActivity(socketId, { level, snrDb, flatlineSec, audioMode }) {
     const a = this.players.get(socketId);
     if (!a || !this.settings.voiceDetection) return;
     a.voiceLevel = level;
     a.voiceSnr = snrDb;
+    // Only turtles generate prey noise ripples and "Loudest Snack" alerts!
+    if (a.role !== ROLES.TURTLE) return;
     if (snrDb > a.stats.peakSnr) a.stats.peakSnr = Math.round(snrDb);
 
-    // Real-world egg chirping boosts hatch sync!
-    if (a.role === ROLES.TURTLE && a.state === TURTLE_STATE.EGG && snrDb >= 10) {
-      a.eggProgress = Math.min(1, a.eggProgress + 0.04);
-      if (a.eggProgress >= 1) {
-        a.state = TURTLE_STATE.CRAWL;
-        if (a.turtleId >= 0) this.swarm.state[a.turtleId] = TURTLE_STATE.CRAWL;
-      }
+    if (a.state === TURTLE_STATE.EGG && snrDb >= 10) {
+      a.eggProgress = Math.min(1, a.eggProgress + 0.045);
+      if (a.eggProgress >= 1) this._completeHatch(a);
     }
 
-    // Flatline / hardware-mute cheese detection -> gentle nervous chirp!
-    if (a.role === ROLES.TURTLE && !a.dead && !a.survived && flatlineSec > 18) {
+    // Flatline / hardware-mute cheese detection (honors couchMode!)
+    if (!this.settings.couchMode && audioMode !== 'couch' && !a.dead && !a.survived && flatlineSec > 18) {
       this.noiseRipples.push({ x: a.x, z: a.z, radius: 220, life: 1.2, loud: false, kind: 'nervous' });
     }
 
-    // Surf acoustic white-noise masking near shoreline!
     const surfMask = a.z > 130 ? 0.52 : 1.0;
     if (snrDb >= 18 && !a.dead && !a.survived && this.matchTime - a.stats.lastAlertSec > 2.0) {
       const radius = (snrDb >= 28 ? BALANCE.VOICE_SHOUT_RADIUS : BALANCE.VOICE_TALK_RADIUS) * surfMask;
@@ -548,8 +615,7 @@ export class GameSim {
       a.stats.noiseAlerts++;
       a.stats.lastAlertSec = this.matchTime;
       this._checkWakeSeaLion(a.x, a.z, radius * 0.8);
-      if (a.role === ROLES.TURTLE && snrDb >= 30) {
-        // Panic spike grants a tiny adrenaline burst at risk of alerting every predator!
+      if (snrDb >= 30) {
         a.stamina = Math.min(100, a.stamina + 18);
       }
       this.io.to(this.room.code).emit('game_event', {
@@ -558,7 +624,6 @@ export class GameSim {
         z: a.z,
         radius,
         loud: snrDb >= 28,
-        // Never leak exact turtle identity!
       });
     }
   }
@@ -571,11 +636,33 @@ export class GameSim {
       this.seaLion.wakeTimer = 7.0;
       this.seaLion.barkCooldown = 9.0;
       this.swarm.applyScatterImpulse(this.seaLion.x, this.seaLion.z, 130, 52);
-      // Scaring overhead gulls!
+      // Scare overhead AI AND human gulls — and startle any predator carrying a turtle nearby!
       for (const ai of this.aiPredators) {
-        if (ai.role === ROLES.SEAGULL && Math.hypot(ai.x - this.seaLion.x, ai.z - this.seaLion.z) < 280) {
+        if (ai.role === ROLES.SEAGULL && Math.hypot(ai.x - this.seaLion.x, ai.z - this.seaLion.z) < 300) {
           ai.state = 'retreat';
-          ai.timer = 4.0;
+          ai.timer = 4.5;
+        }
+      }
+      for (const p of this.players.values()) {
+        if (p.role === ROLES.TURTLE || p.dead) continue;
+        const pd = Math.hypot(p.x - this.seaLion.x, p.z - this.seaLion.z);
+        if (p.role === ROLES.SEAGULL && pd < 260) {
+          p.y = Math.max(p.y + 42, 145);
+          p.diving = false;
+        }
+        if (p.carryingId >= 0 && pd < 160) {
+          const vid = this.humanTurtleMap.get(p.carryingId);
+          const v = vid ? this.players.get(vid) : null;
+          p.carryingId = -1;
+          p.carryingIsHuman = false;
+          p.eatLockTimer = 2.0;
+          if (v) {
+            v.state = TURTLE_STATE.CRAWL;
+            v.carryStruggle = 0;
+            v.grabImmunity = 2.5;
+            v.y = getBeachHeight(v.x, v.z, this.layout) + 0.4;
+            if (v.turtleId >= 0) this.swarm.state[v.turtleId] = TURTLE_STATE.CRAWL;
+          }
         }
       }
       this.io.to(this.room.code).emit('game_event', {
@@ -590,22 +677,18 @@ export class GameSim {
   _handleInteract(a) {
     if (a.dead) return;
     if (a.role === ROLES.TURTLE) {
-      // Flip nearby upside-down friend (silent 0.8s heroic boop-flip!)
       for (const other of this.players.values()) {
         if (other.id === a.id || other.role !== ROLES.TURTLE || other.dead) continue;
-        if (other.state === TURTLE_STATE.FLIPPED && Math.hypot(other.x - a.x, other.z - a.z) < 28) {
+        if (other.state === TURTLE_STATE.FLIPPED && Math.hypot(other.x - a.x, other.z - a.z) < 30) {
           other.state = TURTLE_STATE.CRAWL;
           other.selfRightProg = 0;
-          other.grabImmunity = 1.2;
+          other.grabImmunity = 1.6;
           a.stats.friendsFlipped++;
           if (other.turtleId >= 0) this.swarm.state[other.turtleId] = TURTLE_STATE.CRAWL;
-          this.io.to(this.room.code).emit('game_event', {
-            type: 'friend_flipped',
-            byId: a.id,
-            targetId: other.id,
-            x: other.x,
-            z: other.z,
-          });
+          this._emitSafeGameEvent(
+            { type: 'friend_flipped', byId: a.id, targetId: other.id, x: other.x, z: other.z },
+            { type: 'sand_puff', x: other.x, z: other.z }
+          );
           return;
         }
       }
@@ -613,30 +696,29 @@ export class GameSim {
     }
 
     if (a.role === ROLES.RACCOON) {
-      // Flush nearby seaweed cover or toggle beachfront lantern!
+      // 1) Flush nearby seaweed cover
       for (const sw of this.layout.seaweeds) {
-        if (sw.scatteredTimer <= 0 && Math.hypot(sw.x - a.x, sw.z - a.z) < sw.radius + 26) {
+        if (sw.scatteredTimer <= 0 && Math.hypot(sw.x - a.x, sw.z - a.z) < sw.radius + 28) {
           sw.scatteredTimer = 18;
-          this.swarm.applyScatterImpulse(sw.x, sw.z, 70, 44);
-          this.io.to(this.room.code).emit('game_event', {
-            type: 'seaweed_flushed',
-            id: sw.id,
-            x: sw.x,
-            z: sw.z,
-          });
+          this.swarm.applyScatterImpulse(sw.x, sw.z, 75, 48);
+          this.io.to(this.room.code).emit('game_event', { type: 'seaweed_flushed', id: sw.id, x: sw.x, z: sw.z });
           return;
         }
       }
+      // 2) Roll/flip nearby driftwood to flush hiding hatchlings
+      for (const d of this.layout.driftwoods) {
+        if (Math.hypot(d.x - a.x, d.z - a.z) < d.len * 0.55 + 24) {
+          d.flipped = !d.flipped;
+          this.swarm.applyScatterImpulse(d.x, d.z, 82, 50);
+          this.io.to(this.room.code).emit('game_event', { type: 'driftwood_flipped', id: d.id, x: d.x, z: d.z });
+          return;
+        }
+      }
+      // 3) Toggle beachfront lantern phototaxis trap
       for (const L of this.layout.lanterns) {
-        if (Math.hypot(L.x - a.x, L.z - a.z) < 42) {
+        if (Math.hypot(L.x - a.x, L.z - a.z) < 48) {
           L.active = !L.active;
-          this.io.to(this.room.code).emit('game_event', {
-            type: 'lantern_toggle',
-            id: L.id,
-            active: L.active,
-            x: L.x,
-            z: L.z,
-          });
+          this.io.to(this.room.code).emit('game_event', { type: 'lantern_toggle', id: L.id, active: L.active, x: L.x, z: L.z });
           return;
         }
       }
@@ -647,9 +729,8 @@ export class GameSim {
     if (a.abilityCooldown > 0 || a.stuffedTimer > 0) return;
 
     if (a.role === ROLES.SEAGULL) {
-      // Gull Screech scatters AI turtles to expose real humans!
-      a.abilityCooldown = 10.0;
-      this.swarm.applyScatterImpulse(a.x, a.z, 190, 58);
+      a.abilityCooldown = 9.5;
+      this.swarm.applyScatterImpulse(a.x, a.z, 200, 58);
       this.io.to(this.room.code).emit('game_event', {
         type: 'gull_screech',
         actorId: a.id,
@@ -658,7 +739,6 @@ export class GameSim {
         z: a.z,
       });
     } else if (a.role === ROLES.CRAB) {
-      // Toggle Sand Burrow ambush
       a.burrowed = !a.burrowed;
       a.abilityCooldown = 0.8;
       this.io.to(this.room.code).emit('game_event', {
@@ -669,17 +749,16 @@ export class GameSim {
         z: a.z,
       });
     } else if (a.role === ROLES.RACCOON || a.role === ROLES.SHARK) {
-      // Keen Ears / Electro-Sense ping highlighting nearby moving/noisy turtles
-      a.abilityCooldown = 8.0;
+      a.abilityCooldown = 7.5;
       const pings = [];
       for (const other of this.players.values()) {
         if (other.role !== ROLES.TURTLE || other.dead || other.survived) continue;
+        if (other.state === TURTLE_STATE.TUCK) continue; // Tucked turtles hide from predator sense!
         const d = Math.hypot(other.x - a.x, other.z - a.z);
         if (d < 340 && (other.state === TURTLE_STATE.SPRINT || other.state === TURTLE_STATE.SWIM || other.voiceSnr > 12)) {
           pings.push({ x: other.x, z: other.z, strength: 1 });
         }
       }
-      // Mix in a couple AI decoys so sense gives suspicion, never certainty!
       let decoys = 0;
       for (let i = 0; i < this.swarm.count && decoys < 3; i += 17) {
         if (this.swarm.isHuman[i] || !this.swarm.isAlive(i)) continue;
@@ -694,33 +773,61 @@ export class GameSim {
   }
 
   /**
-   * Lag-compensated swept-capsule hit detection + Belly Satiation anti-spam lockout!
+   * Lag-compensated swept-capsule hit detection + altitude/range validation + Belly Satiation lockout!
    */
   _handlePredatorGrabAttempt(a, payload = {}) {
     if (this.matchTime < BALANCE.PREDATOR_ENTRY_DELAY_SEC && this.players.size > 1) return;
     if (a.carryingId >= 0 || a.eatLockTimer > 0 || a.stuffedTimer > 0 || a.grabCooldown > 0) return;
 
-    a.grabCooldown = a.role === ROLES.CRAB ? 1.4 : a.role === ROLES.SHARK ? 1.6 : 1.1;
+    a.grabCooldown = a.role === ROLES.CRAB ? 1.35 : a.role === ROLES.SHARK ? 1.55 : 1.1;
     a.burrowed = false;
 
-    // Clamped rewind lookup (MAX_REWIND_MS = 150 ms)
+    // Seagull must actually dive low enough to snatch prey off the sand!
+    if (a.role === ROLES.SEAGULL) {
+      const groundAtGull = getBeachHeight(a.x, a.z, this.layout);
+      if (a.y > groundAtGull + 44) {
+        a.eatLockTimer = 0.45;
+        this.io.to(this.room.code).emit('game_event', {
+          type: 'grab_miss',
+          actorId: a.id,
+          role: a.role,
+          x: a.x,
+          z: a.z,
+          reason: 'too_high',
+        });
+        return;
+      }
+    }
+
     const reqMs = clamp(Number(payload.rewindMs) || 0, 0, MAX_REWIND_MS);
     const ticksBack = Math.min(HISTORY_TICKS - 1, Math.round((reqMs / 1000) * TICK_RATE));
     const slot = (this.historyHead - ticksBack + HISTORY_TICKS) % HISTORY_TICKS;
     const hX = this.histX[slot];
     const hZ = this.histZ[slot];
 
-    const sx = Number.isFinite(payload.startX) ? payload.startX : a.x;
-    const sz = Number.isFinite(payload.startZ) ? payload.startZ : a.z;
-    const ex = Number.isFinite(payload.endX) ? payload.endX : a.x + Math.sin(a.yaw) * 28;
-    const ez = Number.isFinite(payload.endZ) ? payload.endZ : a.z + Math.cos(a.yaw) * 28;
+    // Server-validated capsule endpoints (clamped within legitimate reach of actor position!)
+    const maxOffset = 22;
+    const maxLunge = 38;
+    let sx = Number.isFinite(payload.startX) ? payload.startX : a.x;
+    let sz = Number.isFinite(payload.startZ) ? payload.startZ : a.z;
+    const ds = Math.hypot(sx - a.x, sz - a.z);
+    if (ds > maxOffset) {
+      sx = a.x + ((sx - a.x) / ds) * maxOffset;
+      sz = a.z + ((sz - a.z) / ds) * maxOffset;
+    }
+    let ex = Number.isFinite(payload.endX) ? payload.endX : sx + Math.sin(a.yaw) * 28;
+    let ez = Number.isFinite(payload.endZ) ? payload.endZ : sz + Math.cos(a.yaw) * 28;
+    const de = Math.hypot(ex - sx, ez - sz);
+    if (de > maxLunge) {
+      ex = sx + ((ex - sx) / de) * maxLunge;
+      ez = sz + ((ez - sz) / de) * maxLunge;
+    }
 
-    const grabRadius =
+    const baseRadius =
       a.role === ROLES.SEAGULL ? 24 : a.role === ROLES.SHARK ? 26 : a.role === ROLES.CRAB ? 20 : 22;
 
-    // Find closest alive turtle inside swept capsule (prefer exact nearest — never auto-aim humans!)
     let bestId = -1;
-    let bestDist = grabRadius;
+    let bestDist = baseRadius;
     for (let i = 0; i < this.swarm.count; i++) {
       if (!this.swarm.isAlive(i)) continue;
       const st = this.swarm.state[i];
@@ -728,21 +835,21 @@ export class GameSim {
 
       const tx = hX[i];
       const tz = hZ[i];
-      // Seagulls cannot grab turtles safely tucked under intact seaweed or dune sea oats!
       if (a.role === ROLES.SEAGULL && (isInsideSeaweed(tx, tz, this.layout) || isInsideSeaOats(tx, tz, this.layout))) {
         continue;
       }
 
+      // Tucked hatchlings dramatically shrink their grab profile (and gulls glance off tucked shells!)
+      const effRadius = st === TURTLE_STATE.TUCK ? (a.role === ROLES.SEAGULL ? baseRadius * 0.42 : baseRadius * 0.65) : baseRadius;
       const d = distPointToSegment2D(tx, tz, sx, sz, ex, ez);
-      if (d < bestDist) {
+      if (d < Math.min(bestDist, effRadius)) {
         bestDist = d;
         bestId = i;
       }
     }
 
     if (bestId === -1) {
-      // Missed grab — still commit brief recovery so spamming misses hurts!
-      a.eatLockTimer = 0.7;
+      a.eatLockTimer = 0.65;
       this.io.to(this.room.code).emit('game_event', {
         type: 'grab_miss',
         actorId: a.id,
@@ -757,8 +864,8 @@ export class GameSim {
     if (humanSocketId) {
       const victim = this.players.get(humanSocketId);
       if (victim && !victim.dead && !victim.survived && victim.grabImmunity <= 0) {
-        // Trigger Live Carry (3.5 s struggle window — screaming Doppler fades into sky!)
         victim.state = TURTLE_STATE.CARRIED;
+        victim.carryStruggle = 0;
         this.swarm.state[bestId] = TURTLE_STATE.CARRIED;
         a.carryingId = bestId;
         a.carryingIsHuman = true;
@@ -791,6 +898,7 @@ export class GameSim {
     if (a.bellyPips >= BALANCE.BELLY_MAX_PIPS) {
       a.stuffedTimer = BALANCE.STUFFED_STALL_SEC;
       a.bellyPips = 0;
+      a.bellyDecayTimer = 0;
       penaltyType = 'stuffed';
     } else if (a.bellyPips === 2) {
       a.eatLockTimer = BALANCE.AI_EAT_LOCK_SEC + BALANCE.CHOKE_STALL_SEC * 0.6;
@@ -825,7 +933,6 @@ export class GameSim {
       victim.state = TURTLE_STATE.DEAD;
       victim.stats.caughtAtSec = Math.round(this.matchTime);
       if (this.settings.mode === MODES.TURNCOAT) {
-        // Turncoat Party Mode: caught turtle respawns as a Ghost Crab after 4s!
         victim.isSpectating = true;
         setTimeout(() => {
           if (!this.running || this.ended) return;
@@ -869,7 +976,6 @@ export class GameSim {
 
   handleLateJoin(socketId, player) {
     if (this.matchTime <= BALANCE.LATE_JOIN_SEC) {
-      // Possess a rear living AI turtle seamlessly!
       let pickedId = -1;
       for (let i = 0; i < this.swarm.count; i++) {
         if (!this.swarm.isHuman[i] && this.swarm.isAlive(i)) {
@@ -881,68 +987,44 @@ export class GameSim {
         this.swarm.isHuman[pickedId] = 1;
         this.humanTurtleMap.set(pickedId, socketId);
         player.assignedRole = ROLES.TURTLE;
-        this.players.set(socketId, {
-          id: socketId,
-          name: player.name,
-          role: ROLES.TURTLE,
-          originalRole: ROLES.TURTLE,
-          shellTint: player.shellTint,
-          turtleId: pickedId,
-          x: this.swarm.x[pickedId],
-          y: this.swarm.y[pickedId],
-          z: this.swarm.z[pickedId],
-          vx: 0,
-          vy: 0,
-          vz: 0,
-          yaw: 0,
-          pitch: 0,
-          state: TURTLE_STATE.CRAWL,
-          eggProgress: 1,
-          stamina: 100,
-          hydration: 100,
-          diveOxygen: BALANCE.MAX_DIVE_SEC,
-          grabImmunity: 2,
-          selfRightProg: 0,
-          facecampTimer: 0,
-          campTimer: 0,
-          afkTimer: 0,
-          disconnected: false,
-          dead: false,
-          survived: false,
-          isSpectating: false,
-          spiritCooldown: 0,
-          voiceLevel: 0,
-          voiceSnr: 0,
-          bellyPips: 0,
-          input: {},
-          stats: { aiEaten: 0, humanCatches: 0, friendsFlipped: 0, noiseAlerts: 0, peakSnr: 0, closeCalls: 0, timeInFootprints: 0, survived: false, caughtAtSec: -1, lastAlertSec: -10 },
-        });
+        this.players.set(
+          socketId,
+          this._createActor(socketId, player.name, ROLES.TURTLE, {
+            shellTint: player.shellTint,
+            audioMode: player.audioMode,
+            cluster: player.cluster,
+            turtleId: pickedId,
+            x: this.swarm.x[pickedId],
+            y: this.swarm.y[pickedId],
+            z: this.swarm.z[pickedId],
+            yaw: this.swarm.yaw[pickedId],
+            state: TURTLE_STATE.CRAWL,
+            eggProgress: 1,
+            grabImmunity: 2.0,
+          })
+        );
         return;
       }
     }
-    // Late join >30s -> Ocean Spirit spectator until next beach
-    this.players.set(socketId, {
-      id: socketId,
-      name: player.name,
-      role: ROLES.TURTLE,
-      dead: true,
-      isSpectating: true,
-      turtleId: -1,
-      spiritCooldown: 0,
-      x: 0,
-      y: 80,
-      z: 0,
-      input: {},
-      stats: { aiEaten: 0, humanCatches: 0, friendsFlipped: 0, noiseAlerts: 0, peakSnr: 0, closeCalls: 0, timeInFootprints: 0, survived: false, caughtAtSec: -1, lastAlertSec: -10 },
-    });
+
+    this.players.set(
+      socketId,
+      this._createActor(socketId, player.name, ROLES.TURTLE, {
+        dead: true,
+        isSpectating: true,
+        x: 0,
+        y: 80,
+        z: 0,
+        state: TURTLE_STATE.DEAD,
+        eggProgress: 1,
+      })
+    );
   }
 
   handlePlayerLeave(socketId) {
     const a = this.players.get(socketId);
     if (!a) return;
 
-    // Mid-carry disconnect safety:
-    // 1. If a turtle leaves while carried -> convert cleanly to AI ragdoll kill
     if (a.state === TURTLE_STATE.CARRIED) {
       for (const pred of this.players.values()) {
         if (pred.carryingId === a.turtleId) {
@@ -953,14 +1035,14 @@ export class GameSim {
       if (a.turtleId >= 0) this.swarm.isHuman[a.turtleId] = 0;
     }
 
-    // 2. If a predator leaves while carrying a human -> safe drop + 2s grab immunity!
     if (a.carryingId >= 0 && a.carryingIsHuman) {
       const victimId = this.humanTurtleMap.get(a.carryingId);
       const victim = victimId ? this.players.get(victimId) : null;
       if (victim) {
         victim.state = TURTLE_STATE.CRAWL;
+        victim.carryStruggle = 0;
         victim.grabImmunity = 2.0;
-        victim.y = getBeachHeight(victim.x, victim.z, this.layout) + 0.8;
+        victim.y = getBeachHeight(victim.x, victim.z, this.layout) + 0.4;
         this.swarm.state[a.carryingId] = TURTLE_STATE.CRAWL;
       }
     }
@@ -977,10 +1059,17 @@ export class GameSim {
     const now = Date.now();
     const dt = Math.min(0.05, Math.max(0.008, (now - this.lastRealTs) / 1000));
     this.lastRealTs = now;
+    this.stepTick(dt);
+  }
+
+  /**
+   * Deterministic single simulation tick (also callable directly by unit tests!).
+   */
+  stepTick(dt = TICK_DT) {
+    if (this.ended) return;
     this.tick++;
     this.matchTime += dt;
 
-    // Decay seaweed scatter timers & noise ripples
     for (const sw of this.layout.seaweeds) {
       if (sw.scatteredTimer > 0) sw.scatteredTimer = Math.max(0, sw.scatteredTimer - dt);
     }
@@ -993,33 +1082,23 @@ export class GameSim {
       if (this.bannerTimer <= 0) this.bannerText = '';
     }
 
-    // Update 4-Act AI Director
     this._stepDirector(dt);
 
-    // Update human players
     for (const a of this.players.values()) {
       this._stepPlayer(a, dt);
     }
 
-    // Update AI swarm (1,500 typed-array turtles!)
-    this.swarm.step(dt, this.matchTime, this.layout);
+    const newlyEscaped = this.swarm.step(dt, this.matchTime, this.layout);
+    if (newlyEscaped > 0) this.aiEscaped += newlyEscaped;
 
-    // Update AI predators & neutral Sea Lion
     this._stepAiPredators(dt);
     this._stepSeaLion(dt);
-
-    // Record lag-comp ring buffer
     this._recordHistory();
-
-    // Check match end conditions
     this._checkMatchEnd();
-
-    // Broadcast compact tick state to room
     this._broadcastState();
   }
 
   _stepDirector(dt) {
-    // Act progression
     let nextAct = 1;
     for (const act of ACTS) {
       if (this.matchTime >= act.startSec) nextAct = act.id;
@@ -1030,9 +1109,9 @@ export class GameSim {
       if (act) this._setBanner(`ACT ${act.id} · ${act.name} — ${act.hint}`, 4.5);
     }
 
-    // Advancing Dawn Scorch Sunline creeps seaward from dunes starting Act II
-    if (this.matchTime > 40) {
-      this.sunlineZ = Math.min(80, WORLD.MIN_Z + (this.matchTime - 40) * 3.8);
+    // Advancing Dawn Scorch Sunline creeps seaward starting Act II (24s)
+    if (this.matchTime > 26) {
+      this.sunlineZ = Math.min(90, WORLD.MIN_Z + (this.matchTime - 26) * 4.4);
     }
 
     // Unlock Surf-Swap-to-Reef-Shark once vanguard hits wet sand!
@@ -1041,7 +1120,7 @@ export class GameSim {
       for (let i = 0; i < this.swarm.count; i += 8) {
         if (this.swarm.isAlive(i) && this.swarm.z[i] > vanguard) vanguard = this.swarm.z[i];
       }
-      if (vanguard >= BALANCE.SURF_SWAP_Z || this.matchTime > 65) {
+      if (vanguard >= BALANCE.SURF_SWAP_Z || this.matchTime > 52) {
         this.surfSwapUnlocked = true;
         this.io.to(this.room.code).emit('surf_swap_unlocked');
         if (this.players.size > 1) {
@@ -1050,14 +1129,13 @@ export class GameSim {
           for (const a of this.players.values()) {
             const msg = a.role === ROLES.CRAB || a.role === ROLES.RACCOON
               ? 'The swarm hits the surf — press [E] to become a Blacktip Reef Shark!'
-              : 'The swarm hits the breaking surf — reef sharks prowl the shallows!';
+              : 'The swarm hits the breaking surf — blacktip sharks prowl the foam!';
             this.io.to(a.id).emit('director_banner', { text: msg, duration: 4.5 });
           }
         }
       }
     }
 
-    // Rubber-banding #1: Beach Lantern Phototaxis Trap if predators have 0 catches by 80s
     let totalCatches = 0;
     let aliveHumans = 0;
     let totalHumanTurtles = 0;
@@ -1069,11 +1147,12 @@ export class GameSim {
       }
     }
 
-    if (!this.lanternRubberBandDone && this.matchTime > 72 && totalCatches === 0) {
+    // Phototaxis Beach Lantern event during Act II (~34s) while herd is crossing the upper/mid beach!
+    if (!this.lanternRubberBandDone && this.matchTime > 34 && totalCatches === 0) {
       this.lanternRubberBandDone = true;
-      this.lanternEventTimer = 26;
+      this.lanternEventTimer = 24;
       for (const L of this.layout.lanterns) L.active = true;
-      this._setBanner('Beach Lanterns flickered on! AI turtles are veering inland toward the glow.', 5.0);
+      this._setBanner('Beach Lanterns flickered on! Disoriented hatchlings are veering inland — follow the Moonlight Road!', 5.5);
       this.io.to(this.room.code).emit('game_event', { type: 'lantern_trap', active: true });
     }
     if (this.lanternEventTimer > 0) {
@@ -1084,8 +1163,8 @@ export class GameSim {
       }
     }
 
-    // Rubber-banding #2: Sea-Fog + Late Boil Surge if predators eliminate >50% early
-    if (!this.lateBoilTriggered && totalHumanTurtles >= 2 && this.matchTime < 120 && aliveHumans <= totalHumanTurtles * 0.5) {
+    // Sea-Fog + Late Boil Surge if predators eliminate >=50% early
+    if (!this.lateBoilTriggered && totalHumanTurtles >= 2 && this.matchTime < 95 && aliveHumans <= totalHumanTurtles * 0.5) {
       this.lateBoilTriggered = true;
       this.fogBoost = 16;
       const spawned = this.swarm.spawnLateBoil(160, this.seed ^ this.tick, this.layout);
@@ -1103,9 +1182,14 @@ export class GameSim {
     if (a.abilityCooldown > 0) a.abilityCooldown = Math.max(0, a.abilityCooldown - dt);
     if (a.grabCooldown > 0) a.grabCooldown = Math.max(0, a.grabCooldown - dt);
     if (a.wetFeathersTimer > 0) a.wetFeathersTimer = Math.max(0, a.wetFeathersTimer - dt);
+
+    // Properly restart belly decay timer until all pips decay to 0!
     if (a.bellyDecayTimer > 0) {
       a.bellyDecayTimer -= dt;
-      if (a.bellyDecayTimer <= 0) a.bellyPips = Math.max(0, a.bellyPips - 1);
+      if (a.bellyDecayTimer <= 0) {
+        a.bellyPips = Math.max(0, a.bellyPips - 1);
+        a.bellyDecayTimer = a.bellyPips > 0 ? BALANCE.CHOKE_WINDOW_SEC : 0;
+      }
     }
 
     if (a.dead || a.survived) return;
@@ -1136,38 +1220,56 @@ export class GameSim {
   }
 
   _stepTurtlePlayer(a, dt) {
-    if (a.state === TURTLE_STATE.CARRIED) return;
+    if (a.state === TURTLE_STATE.CARRIED) {
+      // Allow rhythmic rocking while carried to assist wriggle escape
+      if (Math.abs(a.input.rockSide) > 0.25) {
+        a.carryStruggle = Math.min(0.95, a.carryStruggle + dt * 0.12);
+      }
+      return;
+    }
 
-    // Nest Collapse / AFK auto-hatch so nobody stalls in the egg forever
+    // Nest Collapse / AFK auto-hatch
     if (a.state === TURTLE_STATE.EGG) {
       if (this.matchTime >= BALANCE.NEST_COLLAPSE_SEC || a.afkTimer >= BALANCE.AFK_AUTOPILOT_SEC) {
-        a.state = TURTLE_STATE.CRAWL;
-        a.eggProgress = 1;
-        if (a.turtleId >= 0) this.swarm.state[a.turtleId] = TURTLE_STATE.CRAWL;
+        this._completeHatch(a);
       } else {
         a.eggProgress = Math.min(1, a.eggProgress + dt * 0.045);
         return;
       }
     }
 
-    // Track close calls near predators for "Oscar-Winning NPC" award!
+    // Close-call proximity tracking & adrenaline stamina refill!
+    let nearThreat = false;
     for (const p of this.players.values()) {
       if (p.role === ROLES.TURTLE || p.dead) continue;
-      if (Math.hypot(p.x - a.x, p.z - a.z) < 75) {
-        a.stats.closeCalls += dt;
-      }
+      const d = Math.hypot(p.x - a.x, p.z - a.z);
+      if (d < 75) a.stats.closeCalls += dt;
+      if (d < 36 && (p.diving || p.role !== ROLES.SEAGULL)) nearThreat = true;
     }
     for (const ai of this.aiPredators) {
-      if (Math.hypot(ai.x - a.x, ai.z - a.z) < 68) a.stats.closeCalls += dt;
+      const d = Math.hypot(ai.x - a.x, ai.z - a.z);
+      if (d < 68) a.stats.closeCalls += dt;
+      if (d < 34 && (ai.state === 'dive' || ai.state === 'lunge')) nearThreat = true;
+    }
+    if (nearThreat && this.matchTime - a.lastCloseCallSec > 5.0) {
+      a.lastCloseCallSec = this.matchTime;
+      a.stamina = Math.min(100, a.stamina + 16);
+      this.io.to(a.id).emit('game_event', { type: 'close_call', kind: 'predator', x: a.x, z: a.z });
     }
 
-    // Footprint time tracking
+    // Wake snoozing Sea Lion if player physically bumps into it!
+    if (Math.hypot(a.x - this.seaLion.x, a.z - this.seaLion.z) < 30) {
+      this._checkWakeSeaLion(a.x, a.z, 35);
+    }
+
     if (isInsideFootprint(a.x, a.z, this.layout)) {
       a.stats.timeInFootprints += dt;
     }
 
-    // Handle upside-down flipped recovery (with anti-facecamp speedup!)
+    // Upside-down flipped recovery (fair solo recovery + anti-facecamp 2x boost!)
     if (a.state === TURTLE_STATE.FLIPPED) {
+      a.vx *= Math.max(0, 1 - dt * 8);
+      a.vz *= Math.max(0, 1 - dt * 8);
       let predatorNear = false;
       for (const p of this.players.values()) {
         if (p.role !== ROLES.TURTLE && !p.dead && Math.hypot(p.x - a.x, p.z - a.z) < BALANCE.FACECAMP_RANGE) {
@@ -1175,14 +1277,15 @@ export class GameSim {
         }
       }
       a.facecampTimer = predatorNear ? a.facecampTimer + dt : 0;
-      const rate = (Math.abs(a.input.rockSide) > 0.2 || Math.abs(a.input.moveX) > 0.2 ? 1.35 : 0.75) *
-        (a.facecampTimer > BALANCE.FACECAMP_TIME_SEC ? 2.0 : 1.0);
+      const rocking = Math.abs(a.input.rockSide) > 0.2 || Math.abs(a.input.moveX) > 0.2;
+      const rate = (rocking ? 1.45 : 0.85) * (a.facecampTimer > BALANCE.FACECAMP_TIME_SEC ? 2.0 : 1.0);
       a.selfRightProg += dt * rate;
+      a.gaitPhase += dt * (rocking ? 14 : 9);
       if (a.selfRightProg >= BALANCE.SELF_RIGHT_SOLO_SEC) {
         a.state = TURTLE_STATE.CRAWL;
         a.selfRightProg = 0;
         a.facecampTimer = 0;
-        a.grabImmunity = 1.5;
+        a.grabImmunity = 1.8;
       }
       if (a.turtleId >= 0) this.swarm.state[a.turtleId] = a.state;
       return;
@@ -1190,16 +1293,18 @@ export class GameSim {
 
     const wave = getWaveState(this.matchTime, a.x);
     const inSwash = a.z >= wave.swashZ - 8;
-    const inSurf = a.z >= wave.swashZ + 32;
+    const inSurf = a.z >= wave.swashZ + 30;
+    const inSeaweed = isInsideSeaweed(a.x, a.z, this.layout);
+    a.surface = getSurfaceType(a.x, a.z, this.matchTime, this.layout);
 
-    // Dumb AFK / Disconnect autopilot (crawls forward slowly, STOPS at surf line so cannot AFK-win!)
+    // Dumb AFK / Disconnect autopilot (crawls forward slowly, STOPS at surf line!)
     let mx = a.input.moveX;
     let mz = a.input.moveZ;
     const isAutopilot = a.disconnected || a.afkTimer >= BALANCE.AFK_AUTOPILOT_SEC;
     if (isAutopilot) {
       if (a.z < 115) {
         mx = 0;
-        mz = 0.75;
+        mz = 0.72;
       } else {
         mx = 0;
         mz = 0;
@@ -1207,10 +1312,10 @@ export class GameSim {
     }
 
     // Scorch Sunline dehydration behind dunes
-    if (a.z < this.sunlineZ && !inSwash && !isInsideSeaweed(a.x, a.z, this.layout)) {
+    if (a.z < this.sunlineZ && !inSwash && !inSeaweed) {
       a.hydration = Math.max(0, a.hydration - dt * 5.2);
     } else if (inSwash) {
-      a.hydration = Math.min(100, a.hydration + dt * 28);
+      a.hydration = Math.min(100, a.hydration + dt * 30);
     }
 
     // Kelp Mites / Sneeze flush for camping motionless >14s
@@ -1220,44 +1325,71 @@ export class GameSim {
       if (a.campTimer > BALANCE.KELP_CAMP_FLUSH_SEC) {
         a.campTimer = 6;
         this.noiseRipples.push({ x: a.x, z: a.z, radius: 180, life: 1.2, loud: false, kind: 'sneeze' });
-        this.io.to(this.room.code).emit('game_event', { type: 'kelp_sneeze', actorId: a.id, x: a.x, z: a.z });
+        this._emitSafeGameEvent(
+          { type: 'kelp_sneeze', actorId: a.id, x: a.x, z: a.z },
+          { type: 'noise_ripple', x: a.x, z: a.z, radius: 180, loud: false }
+        );
       }
     } else {
       a.campTimer = 0;
     }
 
-    // Movement speed computation
-    let speed = BALANCE.TURTLE_CRAWL_SPEED;
-    const canSprint = a.input.sprint && a.stamina > 4 && !a.input.tuck && !a.input.blend;
+    // Stamina hysteresis (eliminates sprint chatter around 4%!)
+    if (a.stamina <= 3) a.sprintExhausted = true;
+    else if (a.stamina >= BALANCE.TURTLE_STAMINA_EXHAUST_THRESH) a.sprintExhausted = false;
+
+    const canSprint = a.input.sprint && !a.sprintExhausted && !a.input.tuck && !a.input.blend;
+    const wantDive = inSurf && a.input.dive && a.diveOxygen > 0.12 && !a.input.tuck;
+
+    // Determine target speed & state (clean non-overlapping branches — NO double SURF_MULT!)
+    let baseSpeed = BALANCE.TURTLE_CRAWL_SPEED;
     if (a.input.tuck) {
-      speed = 0;
+      baseSpeed = 0;
       a.state = TURTLE_STATE.TUCK;
-      a.stamina = Math.min(100, a.stamina + dt * 16);
-    } else if (inSurf && a.input.dive && a.diveOxygen > 0.1) {
+      a.stamina = Math.min(100, a.stamina + dt * 19);
+      a.diveOxygen = Math.min(BALANCE.MAX_DIVE_SEC, a.diveOxygen + dt * 1.2);
+    } else if (wantDive) {
       a.diveOxygen = Math.max(0, a.diveOxygen - dt);
-      speed *= BALANCE.TURTLE_SURF_MULT * 1.1;
+      baseSpeed *= BALANCE.TURTLE_SURF_MULT * BALANCE.TURTLE_DIVE_MULT;
       a.state = TURTLE_STATE.DIVE;
+    } else if (inSurf) {
+      a.diveOxygen = Math.min(BALANCE.MAX_DIVE_SEC, a.diveOxygen + dt * 1.15);
+      baseSpeed *= BALANCE.TURTLE_SURF_MULT;
+      if (canSprint && speedMag > 0.05) {
+        baseSpeed *= 1.22;
+        a.stamina = Math.max(0, a.stamina - dt * 20);
+      } else {
+        a.stamina = Math.min(100, a.stamina + dt * 12);
+      }
+      a.state = TURTLE_STATE.SWIM;
     } else if (canSprint && speedMag > 0.05) {
-      speed *= BALANCE.TURTLE_SPRINT_MULT;
+      baseSpeed *= BALANCE.TURTLE_SPRINT_MULT;
       a.stamina = Math.max(0, a.stamina - dt * 24);
+      a.diveOxygen = Math.min(BALANCE.MAX_DIVE_SEC, a.diveOxygen + dt * 1.2);
       a.state = TURTLE_STATE.SPRINT;
     } else {
-      a.stamina = Math.min(100, a.stamina + dt * 14);
-      a.diveOxygen = Math.min(BALANCE.MAX_DIVE_SEC, a.diveOxygen + dt * 1.1);
-      if (inSurf) a.state = TURTLE_STATE.SWIM;
-      else if (speedMag > 0.05) a.state = TURTLE_STATE.CRAWL;
-      else a.state = TURTLE_STATE.PAUSE;
+      a.stamina = Math.min(100, a.stamina + dt * 15);
+      a.diveOxygen = Math.min(BALANCE.MAX_DIVE_SEC, a.diveOxygen + dt * 1.2);
+      a.state = speedMag > 0.05 ? TURTLE_STATE.CRAWL : TURTLE_STATE.PAUSE;
     }
 
-    // AI Camo ("Blend Walk"): forces exact steady AI speed!
-    if (a.input.blend) {
-      speed = Math.min(speed, BALANCE.TURTLE_CRAWL_SPEED * 0.96);
-    }
-    if (inSwash && !inSurf) speed *= BALANCE.TURTLE_WET_MULT;
-    if (inSurf) speed *= BALANCE.TURTLE_SURF_MULT;
-    if (a.hydration < 25) speed *= 0.72;
+    // Surface multipliers (applied once!)
+    if (!inSurf && inSwash) baseSpeed *= BALANCE.TURTLE_WET_MULT;
+    if (!inSurf && inSeaweed) baseSpeed *= BALANCE.TURTLE_SEAWEED_MULT;
+    if (a.hydration < 25) baseSpeed *= 0.74;
 
-    // Input direction relative to camera yaw
+    // Smart AI Camo ("Blend Walk"): matches exact nearby AI crawl cadence!
+    if (a.input.blend && !inSurf && !a.input.tuck) {
+      baseSpeed = Math.min(baseSpeed, BALANCE.TURTLE_CRAWL_SPEED * 0.96);
+      // Periodic subtle 0.4s micro-pause blend rhythm when holding F
+      const blendCycle = (this.matchTime * 0.65 + (a.turtleId % 7)) % 4.0;
+      if (blendCycle > 3.45 && speedMag > 0.05) {
+        baseSpeed *= 0.15;
+        a.state = TURTLE_STATE.PAUSE;
+      }
+    }
+
+    // Camera-relative desired movement vector
     const camYaw = a.input.yaw || 0;
     const fx = Math.sin(camYaw);
     const fz = Math.cos(camYaw);
@@ -1267,36 +1399,111 @@ export class GameSim {
     const wz = isAutopilot ? 1 : fz * mz + rz * mx;
     const wLen = Math.hypot(wx, wz);
 
-    if (wLen > 0.02 && speed > 0) {
+    // Terrain normal & slope incline physics
+    const norm = getBeachNormal(a.x, a.z, this.layout, this._tmpNorm);
+    const headX = Math.sin(a.yaw);
+    const headZ = Math.cos(a.yaw);
+    const slopeGrade = -(headX * norm.x + headZ * norm.z); // >0 uphill, <0 downhill
+    const slopeSpeedMod = inSurf ? 1.0 : clamp(1.0 - slopeGrade * 0.65, 0.56, 1.24);
+    if (!inSurf && slopeGrade > 0.28 && wLen > 0.05 && a.state === TURTLE_STATE.CRAWL) {
+      a.state = TURTLE_STATE.CLIMB;
+    }
+
+    // Heading-coupled turning + organic flipper-stroke propulsion (ZERO crab-sliding!)
+    let thrustX = 0;
+    let thrustZ = 0;
+    if (wLen > 0.02 && baseSpeed > 0.05) {
       const targetYaw = Math.atan2(wx, wz);
       let dy = targetYaw - a.yaw;
       while (dy > Math.PI) dy -= Math.PI * 2;
       while (dy < -Math.PI) dy += Math.PI * 2;
-      a.yaw += clamp(dy, -BALANCE.TURTLE_TURN_RATE * 1.6 * dt, BALANCE.TURTLE_TURN_RATE * 1.6 * dt);
-      a.x += (wx / wLen) * speed * Math.min(1, wLen) * dt;
-      a.z += (wz / wLen) * speed * Math.min(1, wLen) * dt;
+      const turnRate = (inSurf ? BALANCE.TURTLE_TURN_RATE * 1.45 : BALANCE.TURTLE_TURN_RATE * 1.75);
+      a.yaw += clamp(dy, -turnRate * dt, turnRate * dt);
+
+      // Forward alignment factor: tight turns gently ease forward speed before digging in!
+      const align = Math.max(0.28, Math.cos(dy * 0.85));
+      const strokePulse = inSurf
+        ? 0.84 + 0.28 * Math.max(0, Math.sin(a.gaitPhase))
+        : 0.78 + 0.38 * Math.abs(Math.sin(a.gaitPhase));
+      const mag = Math.min(1, wLen) * baseSpeed * slopeSpeedMod * align * strokePulse;
+      thrustX = Math.sin(a.yaw) * mag;
+      thrustZ = Math.cos(a.yaw) * mag;
     }
 
-    // Ocean wave surge/backwash physics
-    if (inSwash) {
-      const pull = a.state === TURTLE_STATE.DIVE ? 0.12 : inSurf ? 0.36 : 0.56;
-      a.z += wave.flowVelZ * pull * dt;
+    // Velocity integration with surface-specific acceleration & sand/water drag!
+    const accel = inSurf ? BALANCE.TURTLE_ACCEL_SURF : inSwash ? BALANCE.TURTLE_ACCEL_WET : BALANCE.TURTLE_ACCEL_DRY;
+    const drag = inSurf ? BALANCE.TURTLE_DRAG_SURF : inSwash ? BALANCE.TURTLE_DRAG_WET : BALANCE.TURTLE_DRAG_DRY;
+    if (wLen > 0.02 && baseSpeed > 0.05) {
+      const blend = Math.min(1, (accel / Math.max(10, baseSpeed)) * dt * 2.2);
+      a.vx += (thrustX - a.vx) * blend;
+      a.vz += (thrustZ - a.vz) * blend;
+    } else {
+      const damp = Math.max(0, 1 - drag * dt);
+      a.vx *= damp;
+      a.vz *= damp;
     }
+
+    // Ocean wave surge/backwash & breaking wave crest tumble/dive-dodge!
+    if (inSwash) {
+      const pull = a.state === TURTLE_STATE.DIVE ? 0.10 : a.state === TURTLE_STATE.TUCK ? 0.14 : inSurf ? 0.36 : 0.52;
+      a.vz += (wave.flowVelZ * pull - a.vz * 0.15) * Math.min(1, dt * 3.2);
+
+      // Breaking wave crest encounter!
+      const nearBreaker = wave.breakerHeight > 6.5 && Math.abs(a.z - wave.breakCrestZ) < 17;
+      if (nearBreaker && this.matchTime - a.lastWaveTumbleSec > 4.5) {
+        if (a.state === TURTLE_STATE.DIVE) {
+          // Clean wave duck! Reward with adrenaline stamina burst!
+          a.lastWaveTumbleSec = this.matchTime;
+          a.stamina = Math.min(100, a.stamina + 18);
+          a.stats.wavesDucked++;
+          this.io.to(a.id).emit('game_event', { type: 'close_call', kind: 'wave_duck', x: a.x, z: a.z });
+        } else if (a.state !== TURTLE_STATE.TUCK && a.grabImmunity <= 0 && !isAutopilot) {
+          // Un-ducked breaker knocks you backward (and can flip if right on the shallow foam!)
+          a.lastWaveTumbleSec = this.matchTime;
+          a.vz -= 24;
+          if (!inSurf || a.z < wave.swashZ + 55) {
+            a.state = TURTLE_STATE.FLIPPED;
+            a.selfRightProg = 0.6;
+            a.grabImmunity = 2.0;
+            this.io.to(a.id).emit('game_event', { type: 'wave_tumble', x: a.x, z: a.z });
+          }
+        }
+      }
+    }
+
+    a.x += a.vx * dt;
+    a.z += a.vz * dt;
 
     resolveObstacleCollision(a, 1.8, this.layout);
     a.x = clamp(a.x, WORLD.MIN_X + 20, WORLD.MAX_X - 20);
     a.z = clamp(a.z, WORLD.MIN_Z + 18, WORLD.MAX_Z);
 
-    // Post-physics floor clamp — zero tunneling!
-    const groundY = getBeachHeight(a.x, a.z, this.layout);
-    a.y = a.state === TURTLE_STATE.DIVE ? Math.max(groundY + 0.6, -9.0) : groundY + 0.8;
+    // Advance continuous gait phase proportional to true speed
+    const curSpeed = Math.hypot(a.vx, a.vz);
+    a.gaitPhase += dt * (curSpeed > 0.8 ? 0.54 * curSpeed : 1.0);
 
-    // Mirror human turtle position into the unified swarm pool (shuffled anti-ESP ID!)
+    // True buoyant surface swimming & downward underwater diving (NEVER crawls on -34 seafloor!)
+    const groundY = getBeachHeight(a.x, a.z, this.layout);
+    const floorY = groundY + 0.38;
+    if (inSurf) {
+      const waterY = getWaterHeight(a.x, a.z, this.matchTime, this.layout);
+      const targetY = a.state === TURTLE_STATE.DIVE
+        ? Math.max(floorY + 0.4, waterY - 6.8)
+        : Math.max(floorY, waterY - 0.55);
+      a.y += (targetY - a.y) * Math.min(1, dt * 8.5);
+    } else {
+      a.y = floorY;
+    }
+
+    // Mirror human turtle position into unified swarm pool (shuffled anti-ESP ID!)
     if (a.turtleId >= 0) {
       this.swarm.x[a.turtleId] = a.x;
       this.swarm.y[a.turtleId] = a.y;
       this.swarm.z[a.turtleId] = a.z;
+      this.swarm.vx[a.turtleId] = a.vx;
+      this.swarm.vz[a.turtleId] = a.vz;
       this.swarm.yaw[a.turtleId] = a.yaw;
+      this.swarm.phase[a.turtleId] = a.gaitPhase;
       this.swarm.state[a.turtleId] = a.state;
       this.swarm.wetness[a.turtleId] = inSwash ? 1.0 : Math.max(0.1, this.swarm.wetness[a.turtleId] - dt * 0.04);
     }
@@ -1319,11 +1526,16 @@ export class GameSim {
   }
 
   _stepPredatorPlayer(a, dt) {
-    // Freeze speed during AI chew/stuffed lockout penalty!
     const stallMult = a.stuffedTimer > 0 ? 0.42 : a.eatLockTimer > 0 ? 0.55 : 1.0;
     const camYaw = a.input.yaw || a.yaw;
-    a.yaw = camYaw;
     a.pitch = a.input.pitch || 0;
+
+    // Smooth yaw turn (faster for agile crab/raccoon, weighted turn-radius for shark/gull)
+    let dy = camYaw - a.yaw;
+    while (dy > Math.PI) dy -= Math.PI * 2;
+    while (dy < -Math.PI) dy += Math.PI * 2;
+    const maxTurn = a.role === ROLES.SHARK ? 4.2 : a.role === ROLES.SEAGULL ? 5.2 : 9.0;
+    a.yaw += clamp(dy, -maxTurn * dt, maxTurn * dt);
 
     const fx = Math.sin(camYaw);
     const fz = Math.cos(camYaw);
@@ -1334,44 +1546,65 @@ export class GameSim {
     const wLen = Math.hypot(wx, wz);
 
     if (a.role === ROLES.SEAGULL) {
-      const baseSpeed = (a.input.sprint ? 128 : 94) * stallMult * (a.wetFeathersTimer > 0 ? 0.68 : 1);
-      // Seagulls auto-glide forward gently; climb with Space, dive with LMB/Ctrl
-      const glideX = wLen > 0.05 ? wx / wLen : fx * 0.65;
-      const glideZ = wLen > 0.05 ? wz / wLen : fz * 0.65;
-      a.x += glideX * baseSpeed * dt;
-      a.z += glideZ * baseSpeed * dt;
-      const targetAlt = a.input.attack ? 18 : a.input.dive ? 175 : a.stuffedTimer > 0 ? 38 : 115;
-      a.y += (targetAlt - a.y) * Math.min(1, dt * 3.2);
-      const floor = getBeachHeight(a.x, a.z, this.layout) + 6;
+      a.diving = Boolean(a.input.attack && a.stuffedTimer <= 0);
+      const stoopBoost = a.diving ? 1.32 : 1.0;
+      const baseSpeed = (a.input.sprint ? 124 : 90) * stoopBoost * stallMult * (a.wetFeathersTimer > 0 ? 0.68 : 1);
+      const dirX = wLen > 0.05 ? wx / wLen : Math.sin(a.yaw) * 0.72;
+      const dirZ = wLen > 0.05 ? wz / wLen : Math.cos(a.yaw) * 0.72;
+      a.vx += (dirX * baseSpeed - a.vx) * Math.min(1, dt * 4.5);
+      a.vz += (dirZ * baseSpeed - a.vz) * Math.min(1, dt * 4.5);
+      a.x += a.vx * dt;
+      a.z += a.vz * dt;
+
+      const groundY = getBeachHeight(a.x, a.z, this.layout);
+      const targetAlt = a.diving ? groundY + 12 : a.input.dive ? 170 : a.stuffedTimer > 0 ? 38 : 112;
+      const climbRate = a.diving ? 5.8 : 3.2;
+      a.y += (targetAlt - a.y) * Math.min(1, dt * climbRate);
+      const floor = groundY + 6;
       if (a.y < floor) a.y = floor;
+      // Wet feathers if skimming too low over breaking surf!
+      const wave = getWaveState(this.matchTime, a.x);
+      if (a.z > wave.swashZ + 35 && a.y < 14) a.wetFeathersTimer = 2.4;
     } else if (a.role === ROLES.CRAB) {
-      const speed = (a.burrowed ? 18 : a.input.sprint ? 96 : 68) * stallMult;
-      if (wLen > 0.02) {
-        a.x += (wx / wLen) * speed * dt;
-        a.z += (wz / wLen) * speed * dt;
-      }
+      const speed = (a.burrowed ? 8 : a.input.sprint ? 90 : 62) * stallMult;
+      const tvx = wLen > 0.02 ? (wx / wLen) * speed : 0;
+      const tvz = wLen > 0.02 ? (wz / wLen) * speed : 0;
+      a.vx += (tvx - a.vx) * Math.min(1, dt * 9.0);
+      a.vz += (tvz - a.vz) * Math.min(1, dt * 9.0);
+      a.x += a.vx * dt;
+      a.z += a.vz * dt;
+      if (!a.burrowed) resolveObstacleCollision(a, 5.5, this.layout);
       const wave = getWaveState(this.matchTime, a.x);
       if (a.z > wave.swashZ + 55) a.z = wave.swashZ + 55;
-      a.y = getBeachHeight(a.x, a.z, this.layout) + (a.burrowed ? -2.0 : 1.8);
+      const targetY = getBeachHeight(a.x, a.z, this.layout) + (a.burrowed ? -4.2 : 0.5);
+      a.y += (targetY - a.y) * Math.min(1, dt * 8.0);
     } else if (a.role === ROLES.RACCOON) {
-      const speed = (a.input.sprint ? 82 : 56) * stallMult;
-      if (wLen > 0.02) {
-        a.x += (wx / wLen) * speed * dt;
-        a.z += (wz / wLen) * speed * dt;
-      }
+      const speed = (a.input.sprint ? 78 : 52) * stallMult;
+      const tvx = wLen > 0.02 ? (wx / wLen) * speed : 0;
+      const tvz = wLen > 0.02 ? (wz / wLen) * speed : 0;
+      a.vx += (tvx - a.vx) * Math.min(1, dt * 7.5);
+      a.vz += (tvz - a.vz) * Math.min(1, dt * 7.5);
+      a.x += a.vx * dt;
+      a.z += a.vz * dt;
+      resolveObstacleCollision(a, 7.0, this.layout);
       const wave = getWaveState(this.matchTime, a.x);
       if (wave.isSurging && a.z > wave.swashZ + 20) a.z -= 28 * dt;
-      a.y = getBeachHeight(a.x, a.z, this.layout) + 4.0;
+      a.y = getBeachHeight(a.x, a.z, this.layout) + 0.6;
     } else if (a.role === ROLES.SHARK) {
-      const speed = (a.input.sprint ? 115 : 80) * stallMult;
-      if (wLen > 0.02) {
-        a.x += (wx / wLen) * speed * dt;
-        a.z += (wz / wLen) * speed * dt;
-      }
       const wave = getWaveState(this.matchTime, a.x);
-      const minZ = Math.max(150, wave.swashZ + 12);
+      const crestBonus = Math.abs(a.z - wave.breakCrestZ) < 28 ? 1.24 : 1.0;
+      const speed = (a.input.sprint ? 108 : 74) * crestBonus * stallMult;
+      const dirX = wLen > 0.02 ? wx / wLen : Math.sin(a.yaw) * 0.35;
+      const dirZ = wLen > 0.02 ? wz / wLen : Math.cos(a.yaw) * 0.35;
+      a.vx += (dirX * speed - a.vx) * Math.min(1, dt * 4.5);
+      a.vz += (dirZ * speed - a.vz) * Math.min(1, dt * 4.5);
+      a.x += a.vx * dt;
+      a.z += a.vz * dt;
+      const minZ = Math.max(165, wave.swashZ + 18);
       if (a.z < minZ) a.z = minZ;
-      a.y = -4.2;
+      const waterY = getWaterHeight(a.x, a.z, this.matchTime, this.layout);
+      const floorY = getBeachHeight(a.x, a.z, this.layout) + 2.4;
+      a.y = Math.max(floorY, waterY - 3.2);
     }
 
     a.x = clamp(a.x, WORLD.MIN_X + 25, WORLD.MAX_X - 25);
@@ -1384,6 +1617,8 @@ export class GameSim {
     for (const ai of this.aiPredators) {
       if (ai.eatLock > 0) {
         ai.eatLock -= dt;
+        ai.vx *= Math.max(0, 1 - dt * 5);
+        ai.vz *= Math.max(0, 1 - dt * 5);
         continue;
       }
       ai.timer -= dt;
@@ -1397,107 +1632,191 @@ export class GameSim {
           continue;
         }
         if (ai.state === 'patrol') {
-          ai.x += Math.cos(ai.orbitAngle) * 78 * dt;
-          ai.z += Math.sin(ai.orbitAngle) * 62 * dt;
-          ai.x = clamp(ai.x, -560, 560);
-          ai.z = clamp(ai.z, -350, 260);
-          ai.y += (120 - ai.y) * Math.min(1, dt * 2.5);
-          ai.yaw = Math.atan2(Math.cos(ai.orbitAngle), Math.sin(ai.orbitAngle));
+          const vx = Math.cos(ai.orbitAngle) * 76;
+          const vz = Math.sin(ai.orbitAngle) * 60;
+          ai.vx = vx;
+          ai.vz = vz;
+          ai.x = clamp(ai.x + vx * dt, -560, 560);
+          ai.z = clamp(ai.z + vz * dt, -350, 260);
+          ai.y += (118 - ai.y) * Math.min(1, dt * 2.5);
+          ai.yaw = Math.atan2(vx, vz);
           if (ai.timer <= 0) {
-            const target = this._pickAiTarget(ai.x, ai.z, 260, false);
+            const target = this._pickAiTarget(ai.x, ai.z, 270, false);
             if (target) {
-              ai.state = 'dive';
+              // Telegraph warning beat before stoop dive so players can Tuck / dodge!
+              ai.state = 'telegraph';
               ai.targetX = target.x;
               ai.targetZ = target.z;
-              ai.timer = 1.6;
+              ai.timer = 0.65;
+              this.io.to(this.room.code).emit('game_event', {
+                type: 'predator_telegraph',
+                role: ROLES.SEAGULL,
+                x: target.x,
+                z: target.z,
+              });
             } else {
-              ai.timer = 3.0;
+              ai.timer = 2.6;
             }
+          }
+        } else if (ai.state === 'telegraph') {
+          // Bank toward target and begin steep pitch
+          const dx = ai.targetX - ai.x;
+          const dz = ai.targetZ - ai.z;
+          const d = Math.hypot(dx, dz) || 1;
+          ai.vx = (dx / d) * 65;
+          ai.vz = (dz / d) * 65;
+          ai.x += ai.vx * dt;
+          ai.z += ai.vz * dt;
+          ai.y -= 28 * dt;
+          ai.yaw = Math.atan2(dx, dz);
+          if (ai.timer <= 0) {
+            ai.state = 'dive';
+            ai.timer = 1.45;
           }
         } else if (ai.state === 'dive') {
           const dx = ai.targetX - ai.x;
           const dz = ai.targetZ - ai.z;
           const d = Math.hypot(dx, dz) || 1;
-          ai.x += (dx / d) * Math.min(d, 130 * dt);
-          ai.z += (dz / d) * Math.min(d, 130 * dt);
+          ai.vx = (dx / d) * 134;
+          ai.vz = (dz / d) * 134;
+          ai.x += (dx / d) * Math.min(d, 134 * dt);
+          ai.z += (dz / d) * Math.min(d, 134 * dt);
           const groundY = getBeachHeight(ai.x, ai.z, this.layout) + 4;
-          ai.y += (groundY - ai.y) * Math.min(1, dt * 4.2);
+          ai.y += (groundY - ai.y) * Math.min(1, dt * 4.8);
           ai.yaw = Math.atan2(dx, dz);
           if (d < 16 || ai.timer <= 0) {
             this._aiPredatorBite(ai, 20);
             ai.state = 'patrol';
-            ai.timer = 4.2 + this.rng() * 4.5;
-            ai.eatLock = 1.5;
+            ai.timer = 4.2 + this.rng() * 4.0;
+            ai.eatLock = 2.0;
           }
         }
       } else if (ai.role === ROLES.CRAB) {
-        const target = this._pickAiTarget(ai.x, ai.z, 150, false);
-        if (target && ai.timer <= 0) {
+        const target = this._pickAiTarget(ai.x, ai.z, 155, false);
+        if (ai.state === 'telegraph') {
+          ai.vx = 0;
+          ai.vz = 0;
+          if (ai.timer <= 0) {
+            ai.state = 'lunge';
+            ai.timer = 1.6;
+          }
+        } else if (ai.state === 'lunge' && target) {
           const dx = target.x - ai.x;
           const dz = target.z - ai.z;
           const d = Math.hypot(dx, dz) || 1;
-          ai.x += (dx / d) * Math.min(d, 58 * dt);
-          ai.z += (dz / d) * Math.min(d, 58 * dt);
-          ai.yaw = Math.atan2(dx, dz) + Math.PI / 2; // sideways scuttle!
-          if (d < 14) {
-            this._aiPredatorBite(ai, 14);
-            ai.eatLock = 3.2;
-            ai.timer = 2.0;
+          ai.vx = (dx / d) * 46;
+          ai.vz = (dz / d) * 46;
+          ai.x += (dx / d) * Math.min(d, 46 * dt);
+          ai.z += (dz / d) * Math.min(d, 46 * dt);
+          resolveObstacleCollision(ai, 5.5, this.layout);
+          ai.yaw = Math.atan2(dx, dz) + Math.PI / 2;
+          if (d < 14 || ai.timer <= 0) {
+            if (d < 16) this._aiPredatorBite(ai, 15);
+            ai.state = 'patrol';
+            ai.eatLock = 3.6;
+            ai.timer = 2.4;
           }
+        } else if (target && ai.timer <= 0) {
+          ai.state = 'telegraph';
+          ai.targetX = target.x;
+          ai.targetZ = target.z;
+          ai.timer = 0.45;
+          this.io.to(this.room.code).emit('game_event', {
+            type: 'predator_telegraph',
+            role: ROLES.CRAB,
+            x: ai.x,
+            z: ai.z,
+          });
         } else {
-          // Patrol near burrow
-          const bx = ai.homeBurrow.x + Math.sin(this.matchTime * 0.7 + ai.orbitAngle) * 55;
-          const bz = ai.homeBurrow.z + Math.cos(this.matchTime * 0.5 + ai.orbitAngle) * 35;
+          ai.state = 'patrol';
+          const bx = ai.homeBurrow.x + Math.sin(this.matchTime * 0.7 + ai.orbitAngle) * 58;
+          const bz = ai.homeBurrow.z + Math.cos(this.matchTime * 0.5 + ai.orbitAngle) * 38;
           const dx = bx - ai.x;
           const dz = bz - ai.z;
           const d = Math.hypot(dx, dz) || 1;
-          ai.x += (dx / d) * 32 * dt;
-          ai.z += (dz / d) * 32 * dt;
+          ai.vx = (dx / d) * 30;
+          ai.vz = (dz / d) * 30;
+          ai.x += ai.vx * dt;
+          ai.z += ai.vz * dt;
+          resolveObstacleCollision(ai, 5.5, this.layout);
           ai.yaw = Math.atan2(dx, dz) + Math.PI / 2;
         }
-        ai.y = getBeachHeight(ai.x, ai.z, this.layout) + 1.8;
+        ai.y = getBeachHeight(ai.x, ai.z, this.layout) + 0.5;
       } else if (ai.role === ROLES.RACCOON) {
-        const target = this._pickAiTarget(ai.x, ai.z, 180, false);
+        const target = this._pickAiTarget(ai.x, ai.z, 185, false);
         if (target) {
           const dx = target.x - ai.x;
           const dz = target.z - ai.z;
           const d = Math.hypot(dx, dz) || 1;
-          ai.x += (dx / d) * Math.min(d, 40 * dt);
-          ai.z += (dz / d) * Math.min(d, 40 * dt);
+          ai.vx = (dx / d) * 38;
+          ai.vz = (dz / d) * 38;
+          ai.x += (dx / d) * Math.min(d, 38 * dt);
+          ai.z += (dz / d) * Math.min(d, 38 * dt);
+          resolveObstacleCollision(ai, 6.5, this.layout);
           ai.yaw = Math.atan2(dx, dz);
           if (d < 15) {
             this._aiPredatorBite(ai, 15);
-            ai.eatLock = 3.5;
+            ai.eatLock = 3.8;
+          }
+        } else {
+          // Active dune & debris-line patrol (never stands frozen!)
+          const vx = ai.patrolDir * 28;
+          const vz = Math.sin(this.matchTime * 0.45 + ai.orbitAngle) * 14;
+          ai.vx = vx;
+          ai.vz = vz;
+          ai.x += vx * dt;
+          ai.z += vz * dt;
+          if (ai.x < -480) ai.patrolDir = 1;
+          else if (ai.x > 480) ai.patrolDir = -1;
+          resolveObstacleCollision(ai, 6.5, this.layout);
+          ai.yaw = Math.atan2(vx, vz);
+          // Flush any seaweed clump it prowls past!
+          for (const sw of this.layout.seaweeds) {
+            if (sw.scatteredTimer <= 0 && Math.hypot(sw.x - ai.x, sw.z - ai.z) < sw.radius + 12) {
+              sw.scatteredTimer = 14;
+              this.swarm.applyScatterImpulse(sw.x, sw.z, 65, 42);
+              this.io.to(this.room.code).emit('game_event', { type: 'seaweed_flushed', id: sw.id, x: sw.x, z: sw.z });
+              break;
+            }
           }
         }
         ai.z = clamp(ai.z, -350, 90);
-        ai.y = getBeachHeight(ai.x, ai.z, this.layout) + 4.0;
+        ai.y = getBeachHeight(ai.x, ai.z, this.layout) + 0.6;
       } else if (ai.role === ROLES.SHARK) {
         const wave = getWaveState(this.matchTime, ai.x);
-        const target = this._pickAiTarget(ai.x, ai.z, 190, true);
+        const target = this._pickAiTarget(ai.x, ai.z, 200, true);
         if (target) {
           const dx = target.x - ai.x;
           const dz = target.z - ai.z;
           const d = Math.hypot(dx, dz) || 1;
-          ai.x += (dx / d) * Math.min(d, 72 * dt);
-          ai.z += (dz / d) * Math.min(d, 72 * dt);
+          ai.vx = (dx / d) * 68;
+          ai.vz = (dz / d) * 68;
+          ai.x += (dx / d) * Math.min(d, 68 * dt);
+          ai.z += (dz / d) * Math.min(d, 68 * dt);
           ai.yaw = Math.atan2(dx, dz);
           if (d < 18) {
             this._aiPredatorBite(ai, 18);
-            ai.eatLock = 2.8;
+            ai.eatLock = 3.2;
           }
         } else {
-          ai.x += Math.sin(this.matchTime * 0.4 + ai.orbitAngle) * 65 * dt;
-          ai.yaw = Math.cos(this.matchTime * 0.4 + ai.orbitAngle) > 0 ? Math.PI / 2 : -Math.PI / 2;
+          // Fixed patrol yaw: matches velocity direction (NEVER swims backwards!)
+          const vx = Math.sin(this.matchTime * 0.4 + ai.orbitAngle) * 65;
+          const vz = Math.cos(this.matchTime * 0.25 + ai.orbitAngle) * 14;
+          ai.vx = vx;
+          ai.vz = vz;
+          ai.x = clamp(ai.x + vx * dt, -560, 560);
+          ai.z += vz * dt;
+          ai.yaw = Math.atan2(vx, vz);
         }
-        ai.z = clamp(ai.z, Math.max(195, wave.swashZ + 30), 470);
-        ai.y = -4.2;
+        ai.z = clamp(ai.z, Math.max(195, wave.swashZ + 32), 470);
+        const waterY = getWaterHeight(ai.x, ai.z, this.matchTime, this.layout);
+        const floorY = getBeachHeight(ai.x, ai.z, this.layout) + 2.4;
+        ai.y = Math.max(floorY, waterY - 3.2);
       }
     }
   }
 
   _pickAiTarget(x, z, maxDist, waterOnly) {
-    // Prioritize loud noise ripples first!
     for (const nr of this.noiseRipples) {
       if (Math.hypot(nr.x - x, nr.z - z) < nr.radius * 0.8 + maxDist * 0.3) {
         if (!waterOnly || nr.z > 180) return { x: nr.x, z: nr.z };
@@ -1505,11 +1824,15 @@ export class GameSim {
     }
     let best = null;
     let bestD = maxDist;
-    for (let i = 0; i < this.swarm.count; i += 6) {
+    // Rotate scan offset every tick so NO turtle is ever permanently skipped!
+    const stride = 4;
+    const startOffset = this.tick % stride;
+    for (let i = startOffset; i < this.swarm.count; i += stride) {
       if (!this.swarm.isAlive(i)) continue;
       const tz = this.swarm.z[i];
       if (waterOnly && tz < 190) continue;
-      if (this.swarm.state[i] === TURTLE_STATE.EGG || this.swarm.state[i] === TURTLE_STATE.DIVE) continue;
+      const st = this.swarm.state[i];
+      if (st === TURTLE_STATE.EGG || st === TURTLE_STATE.DIVE || st === TURTLE_STATE.TUCK) continue;
       const tx = this.swarm.x[i];
       if (isInsideSeaweed(tx, tz, this.layout) || isInsideSeaOats(tx, tz, this.layout)) continue;
       const d = Math.hypot(tx - x, tz - z);
@@ -1533,19 +1856,22 @@ export class GameSim {
       if (hid) {
         const v = this.players.get(hid);
         if (v && !v.dead && !v.survived && v.grabImmunity <= 0) {
-          // Flip or gentle knock with warning for solo fairness, lethal on second un-dodged hit
+          // Tucked turtles deflect overhead gull swoops!
+          if (v.state === TURTLE_STATE.TUCK && ai.role === ROLES.SEAGULL) {
+            v.grabImmunity = 2.0;
+            v.stamina = Math.min(100, v.stamina + 15);
+            this.io.to(v.id).emit('game_event', { type: 'close_call', kind: 'tuck_deflect', x: v.x, z: v.z });
+            return;
+          }
           if (v.state !== TURTLE_STATE.FLIPPED) {
             v.state = TURTLE_STATE.FLIPPED;
             v.selfRightProg = 0;
-            v.grabImmunity = 2.6;
+            v.grabImmunity = 3.6; // Fair recovery window exceeding SELF_RIGHT_SOLO_SEC!
             this.swarm.state[i] = TURTLE_STATE.FLIPPED;
-            this.io.to(this.room.code).emit('game_event', {
-              type: 'ai_knocked_flip',
-              victimId: v.id,
-              role: ai.role,
-              x: v.x,
-              z: v.z,
-            });
+            this._emitSafeGameEvent(
+              { type: 'ai_knocked_flip', victimId: v.id, role: ai.role, x: v.x, z: v.z },
+              { type: 'sand_puff', x: v.x, z: v.z }
+            );
           } else {
             v.dead = true;
             v.isSpectating = true;
@@ -1590,21 +1916,26 @@ export class GameSim {
   }
 
   _checkMatchEnd() {
-    let totalHumans = 0;
+    let totalHumanTurtles = 0;
     let aliveTurtles = 0;
     let escapedTurtles = 0;
     for (const a of this.players.values()) {
-      if (a.originalRole === ROLES.TURTLE || a.role === ROLES.TURTLE) {
-        totalHumans++;
+      if (a.originalRole === ROLES.TURTLE) {
+        totalHumanTurtles++;
         if (a.survived) escapedTurtles++;
-        else if (!a.dead) aliveTurtles++;
+        // Fix Turncoat soft-lock: only count actors STILL playing as TURTLE!
+        else if (!a.dead && a.role === ROLES.TURTLE) aliveTurtles++;
       }
     }
 
     const timeUp = this.matchTime >= BALANCE.MATCH_DURATION_SEC;
-    const allResolved = totalHumans > 0 && aliveTurtles === 0;
-    if (timeUp || allResolved) {
-      this._endMatch(escapedTurtles, totalHumans);
+    const allHumansResolved = totalHumanTurtles > 0 && aliveTurtles === 0;
+    // Solo predator mode: end cleanly if every AI turtle has already died/escaped!
+    const aiRemaining = Math.max(0, this.totalTurtles - this.aiDead - this.aiEscaped - totalHumanTurtles);
+    const soloPredDone = totalHumanTurtles === 0 && this.matchTime > 15 && aiRemaining === 0;
+
+    if (timeUp || allHumansResolved || soloPredDone) {
+      this._endMatch(escapedTurtles, totalHumanTurtles);
     }
   }
 
@@ -1613,7 +1944,7 @@ export class GameSim {
     this.stop();
 
     const quotaNeeded = Math.max(1, Math.ceil(totalHumans * BALANCE.SURVIVAL_QUOTA_RATIO));
-    const turtlesWon = escapedTurtles >= quotaNeeded;
+    const turtlesWon = totalHumans > 0 ? escapedTurtles >= quotaNeeded : this.aiEscaped > this.totalTurtles * 0.4;
 
     let aiEscaped = 0;
     for (let i = 0; i < this.swarm.count; i++) {
@@ -1648,19 +1979,23 @@ export class GameSim {
     if (npc && npc.stats.closeCalls > 1) {
       awards.push({ title: 'Oscar-Winning NPC', winner: npc.name, stat: `${npc.stats.closeCalls.toFixed(1)}s blending near predators` });
     }
-    const hero = list.sort((a, b) => b.stats.friendsFlipped - a.stats.friendsFlipped)[0];
+    const surfer = [...list].sort((a, b) => b.stats.wavesDucked - a.stats.wavesDucked)[0];
+    if (surfer && surfer.stats.wavesDucked > 0) {
+      awards.push({ title: 'Wave Phantom', winner: surfer.name, stat: `${surfer.stats.wavesDucked} breaking waves ducked` });
+    }
+    const hero = [...list].sort((a, b) => b.stats.friendsFlipped - a.stats.friendsFlipped)[0];
     if (hero && hero.stats.friendsFlipped > 0) {
       awards.push({ title: 'Hero Flipper', winner: hero.name, stat: `${hero.stats.friendsFlipped} stranded friends rescued` });
     }
-    const sniper = list.sort((a, b) => b.stats.humanCatches - a.stats.humanCatches)[0];
+    const sniper = [...list].sort((a, b) => b.stats.humanCatches - a.stats.humanCatches)[0];
     if (sniper && sniper.stats.humanCatches > 0) {
       awards.push({ title: 'Apex Sniper', winner: sniper.name, stat: `${sniper.stats.humanCatches} hatchlings snatched` });
     }
-    const buffet = list.sort((a, b) => b.stats.aiEaten - a.stats.aiEaten)[0];
+    const buffet = [...list].sort((a, b) => b.stats.aiEaten - a.stats.aiEaten)[0];
     if (buffet && buffet.stats.aiEaten >= 2) {
       awards.push({ title: 'AI Buffet Champion', winner: buffet.name, stat: `${buffet.stats.aiEaten} innocent bots swallowed` });
     }
-    const crater = list.sort((a, b) => b.stats.timeInFootprints - a.stats.timeInFootprints)[0];
+    const crater = [...list].sort((a, b) => b.stats.timeInFootprints - a.stats.timeInFootprints)[0];
     if (crater && crater.stats.timeInFootprints > 2) {
       awards.push({ title: 'Crater Victim', winner: crater.name, stat: `${crater.stats.timeInFootprints.toFixed(1)}s trapped in footprints` });
     }
@@ -1672,23 +2007,14 @@ export class GameSim {
   }
 
   _broadcastState() {
-    // Rolling-slice quantized swarm update (90 turtles/tick, uniform anti-ESP!)
     const sliceLen = Math.min(BALANCE.ROLLING_SLICE_PER_TICK, this.swarm.count);
-    const slice = [];
+    const slice = new Array(sliceLen * this.sliceStride);
     for (let k = 0; k < sliceLen; k++) {
       const id = (this.sliceCursor + k) % this.swarm.count;
-      slice.push(
-        id,
-        Math.round(this.swarm.x[id] * 10),
-        Math.round(this.swarm.z[id] * 10),
-        Math.round((((this.swarm.yaw[id] % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2)) * 10),
-        this.swarm.state[id],
-        Math.round(this.swarm.wetness[id] * 100)
-      );
+      this.swarm.packEntry(id, slice, k * this.sliceStride);
     }
     this.sliceCursor = (this.sliceCursor + sliceLen) % this.swarm.count;
 
-    // Public Predator positions (visible to all)
     const predators = [];
     for (const p of this.players.values()) {
       if (p.role !== ROLES.TURTLE && !p.dead) {
@@ -1699,7 +2025,10 @@ export class GameSim {
           x: Math.round(p.x * 10) / 10,
           y: Math.round(p.y * 10) / 10,
           z: Math.round(p.z * 10) / 10,
+          vx: Math.round(p.vx * 10) / 10,
+          vz: Math.round(p.vz * 10) / 10,
           yaw: Math.round(p.yaw * 100) / 100,
+          diving: p.diving,
           burrowed: p.burrowed,
           stuffed: p.stuffedTimer > 0,
           carrying: p.carryingId >= 0,
@@ -1712,6 +2041,8 @@ export class GameSim {
       x: Math.round(ai.x * 10) / 10,
       y: Math.round(ai.y * 10) / 10,
       z: Math.round(ai.z * 10) / 10,
+      vx: Math.round((ai.vx || 0) * 10) / 10,
+      vz: Math.round((ai.vz || 0) * 10) / 10,
       yaw: Math.round(ai.yaw * 100) / 100,
       state: ai.state,
     }));
@@ -1725,7 +2056,7 @@ export class GameSim {
       if (a.originalRole === ROLES.TURTLE) {
         humansTotal++;
         if (a.survived) humansEscaped++;
-        else if (!a.dead) humansAlive++;
+        else if (!a.dead && a.role === ROLES.TURTLE) humansAlive++;
       }
     }
 
@@ -1739,6 +2070,7 @@ export class GameSim {
       predators,
       aiPreds,
       seaLion: { x: this.seaLion.x, y: this.seaLion.y, z: this.seaLion.z, awake: this.seaLion.awake },
+      sliceStride: this.sliceStride,
       slice,
       aliveMask,
       humansEscaped,
@@ -1747,7 +2079,6 @@ export class GameSim {
       aiAlive: Math.max(0, this.totalTurtles - this.aiDead - this.aiEscaped - humansTotal),
     };
 
-    // Personalized private state per socket (so predators NEVER receive human turtle identity list!)
     for (const a of this.players.values()) {
       const friendPositions = [];
       if (a.role === ROLES.TURTLE && this.settings.friendTags !== 'off') {
@@ -1761,7 +2092,9 @@ export class GameSim {
               x: Math.round(other.x * 10) / 10,
               y: Math.round(other.y * 10) / 10,
               z: Math.round(other.z * 10) / 10,
+              state: other.state,
               flipped: other.state === TURTLE_STATE.FLIPPED,
+              carried: other.state === TURTLE_STATE.CARRIED,
             });
           }
         }
@@ -1771,16 +2104,24 @@ export class GameSim {
         ...common,
         me: {
           role: a.role,
-          x: Math.round(a.x * 10) / 10,
-          y: Math.round(a.y * 10) / 10,
-          z: Math.round(a.z * 10) / 10,
-          yaw: Math.round(a.yaw * 100) / 100,
+          x: Math.round(a.x * 100) / 100,
+          y: Math.round(a.y * 100) / 100,
+          z: Math.round(a.z * 100) / 100,
+          vx: Math.round(a.vx * 10) / 10,
+          vy: Math.round(a.vy * 10) / 10,
+          vz: Math.round(a.vz * 10) / 10,
+          yaw: Math.round(a.yaw * 1000) / 1000,
+          gaitPhase: Math.round(a.gaitPhase * 100) / 100,
+          surface: a.surface,
           state: a.state,
           eggProgress: Math.round(a.eggProgress * 100) / 100,
           stamina: Math.round(a.stamina),
+          sprintExhausted: a.sprintExhausted,
           hydration: Math.round(a.hydration),
           diveOxygen: Math.round(a.diveOxygen * 10) / 10,
           selfRightProg: Math.round((a.selfRightProg / BALANCE.SELF_RIGHT_SOLO_SEC) * 100) / 100,
+          carryStruggle: Math.round(a.carryStruggle * 100) / 100,
+          grabImmunity: Math.round(a.grabImmunity * 10) / 10,
           dead: a.dead,
           survived: a.survived,
           isSpectating: a.isSpectating,
@@ -1789,8 +2130,10 @@ export class GameSim {
           stuffed: Math.round(a.stuffedTimer * 10) / 10,
           abilityCd: Math.round(a.abilityCooldown * 10) / 10,
           carrying: a.carryingId >= 0,
+          diving: a.diving,
           burrowed: a.burrowed,
           surfSwapReady: this.surfSwapUnlocked && (a.role === ROLES.CRAB || a.role === ROLES.RACCOON),
+          lastSeq: a.input.seq || 0,
         },
         friends: friendPositions,
       });
