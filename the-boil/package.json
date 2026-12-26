@@ -1,0 +1,22 @@
+{
+  "name": "the-boil",
+  "version": "1.0.0",
+  "description": "Photorealistic LAN multiplayer sea turtle hatchling survival game with proximity voice chat, swarm AI, and cross-device controls.",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "start": "node server/index.js",
+    "test": "node server/test-sim.js"
+  },
+  "dependencies": {
+    "express": "^5.3.0",
+    "qrcode": "^1.5.4",
+    "socket.io": "^4.8.4",
+    "socket.io-client": "^4.8.4",
+    "three": "^0.188.0"
+  },
+  "devDependencies": {
+    "vite": "^8.4.6"
+  }
+}
