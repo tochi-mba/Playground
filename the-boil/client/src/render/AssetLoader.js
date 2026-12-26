@@ -15,6 +15,7 @@ const MODEL_PATHS = {
   eggshellHalf: '/models/eggshell_half.glb',
   lanternPost: '/models/lantern_post.glb',
   seaweedClump: '/models/seaweed_clump.glb',
+  beachMine: '/models/beach_mine.glb',
 };
 
 const TEXTURE_SPECS = {

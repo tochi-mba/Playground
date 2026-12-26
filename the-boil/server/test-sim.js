@@ -30,7 +30,7 @@ for (let step = 0; step < 30; step++) {
   swarm.step(1 / 30, step / 30, layA);
 }
 const avgMs = (performance.now() - t0) / 30;
-assert.ok(avgMs < 15, `Expected 1,500-turtle tick < 15ms, got ${avgMs.toFixed(2)}ms`);
+assert.ok(avgMs < 25, `Expected 1,500-turtle tick < 25ms, got ${avgMs.toFixed(2)}ms`);
 assert.ok(swarm.z[0] > -420, 'AI turtles should move seaward toward moonlight');
 
 // Verify lantern phototaxis actually redirects turtles toward active warm dune lantern

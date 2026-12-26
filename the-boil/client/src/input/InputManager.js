@@ -95,6 +95,9 @@ export class InputManager {
       if (code === 'KeyR' && !e.repeat && isPlaying && !this.trackpadMode) {
         this.callbacks.onAbility?.();
       }
+      if (code === 'KeyF' && !e.repeat && isPlaying && this.trackpadMode) {
+        this.callbacks.onAbility?.();
+      }
       if (code === 'KeyV' && isPlaying) {
         this.callbacks.onPtt?.(true);
       }
@@ -194,10 +197,14 @@ export class InputManager {
 
     window.addEventListener('mouseup', (e) => {
       if (e.button === 0) {
-        if (this._dragLook.active && !this._dragLook.moved && document.pointerLockElement !== this.canvas) {
+        const wasLocked = document.pointerLockElement === this.canvas;
+        if (wasLocked) {
+          this.callbacks.onAttackRelease?.();
+        } else if (this._dragLook.active && !this._dragLook.moved) {
           // Short unlocked click without drag fires attack in fallback mode
           if (this.callbacks.shouldLockPointer?.() && !this.callbacks.isEggMode?.()) {
             this.callbacks.onAttack?.();
+            this.callbacks.onAttackRelease?.();
           }
         }
         this.mouseDown = false;
@@ -207,12 +214,13 @@ export class InputManager {
 
     window.addEventListener('mousemove', (e) => {
       const ySign = this.invertY ? -1 : 1;
+      const [minP, maxP] = this.callbacks.getPitchLimits ? this.callbacks.getPitchLimits() : [-0.85, 0.85];
       if (document.pointerLockElement === this.canvas) {
         // Clamp Pointer Lock spikes (Chrome ±800px glitch protection)
         const mx = Math.max(-120, Math.min(120, e.movementX || 0));
         const my = Math.max(-120, Math.min(120, e.movementY || 0));
         this.yaw -= mx * this.mouseSens;
-        this.pitch = Math.max(-0.85, Math.min(0.85, this.pitch + my * this.mouseSens * 0.85 * ySign));
+        this.pitch = Math.max(minP, Math.min(maxP, this.pitch + my * this.mouseSens * 0.85 * ySign));
       } else if (this._dragLook.active && this.callbacks.shouldLockPointer?.()) {
         const dx = e.clientX - this._dragLook.lastX;
         const dy = e.clientY - this._dragLook.lastY;
@@ -220,7 +228,7 @@ export class InputManager {
         this._dragLook.lastX = e.clientX;
         this._dragLook.lastY = e.clientY;
         this.yaw -= dx * 0.0046;
-        this.pitch = Math.max(-0.85, Math.min(0.85, this.pitch + dy * 0.0038 * ySign));
+        this.pitch = Math.max(minP, Math.min(maxP, this.pitch + dy * 0.0038 * ySign));
       }
     });
 
@@ -246,8 +254,9 @@ export class InputManager {
         if (Math.hypot(dx, dy) > 4) this.touchLook.moved = true;
         this.touchLook.lastX = e.clientX;
         this.touchLook.lastY = e.clientY;
+        const [minP, maxP] = this.callbacks.getPitchLimits ? this.callbacks.getPitchLimits() : [-0.85, 0.85];
         this.yaw -= dx * 0.0052;
-        this.pitch = Math.max(-0.85, Math.min(0.85, this.pitch + dy * 0.0042));
+        this.pitch = Math.max(minP, Math.min(maxP, this.pitch + dy * 0.0042));
       }
     });
     const endTouchLook = (e) => {
@@ -431,8 +440,9 @@ export class InputManager {
       // Smooth quadratic aim curve on right stick
       const rxCurve = Math.sign(rx) * rx * rx;
       const ryCurve = Math.sign(ry) * ry * ry;
+      const [minP, maxP] = this.callbacks.getPitchLimits ? this.callbacks.getPitchLimits() : [-0.85, 0.85];
       this.yaw -= rxCurve * dt * 3.1;
-      this.pitch = Math.max(-0.85, Math.min(0.85, this.pitch + ryCurve * dt * 2.1));
+      this.pitch = Math.max(minP, Math.min(maxP, this.pitch + ryCurve * dt * 2.1));
 
       if (gp.buttons[7]?.value > 0.3) sprint = true;
       if (gp.buttons[4]?.pressed) blend = true;
@@ -450,6 +460,7 @@ export class InputManager {
       if (b2 && !prev.b2) this.callbacks.onInteract?.();
       if (b3 && !prev.b3) this.callbacks.onAbility?.();
       if (b5 && !prev.b5) this.callbacks.onAttack?.();
+      if (!b5 && prev.b5) this.callbacks.onAttackRelease?.();
 
       this._prevGpButtons.set(gp.index, { b0, b2, b3, b5 });
       break;

@@ -38,20 +38,33 @@ const CINEMATIC_GRADE_SHADER = {
 
     void main() {
       vec2 uv = vUv;
-      // Subtle underwater refraction ripple when diving beneath breaking surf
+      // Silky liquid refraction warp + subtle peripheral chromatic aberration when submerged!
+      vec3 col;
       if (uUnderwater > 0.01) {
-        uv.x += sin(uv.y * 28.0 + uTime * 4.5) * 0.0038 * uUnderwater;
-        uv.y += cos(uv.x * 22.0 - uTime * 3.8) * 0.0028 * uUnderwater;
-      }
+        vec2 warp = vec2(
+          sin(uv.y * 14.0 + uTime * 2.6 + uv.x * 6.0) * 0.0022,
+          cos(uv.x * 12.0 - uTime * 2.2 + uv.y * 5.0) * 0.0018
+        ) * uUnderwater;
+        vec2 wUv = clamp(uv + warp, 0.001, 0.999);
+        vec2 edgeOff = (wUv - 0.5) * 0.0045 * uUnderwater;
+        float rC = texture2D(tDiffuse, clamp(wUv + edgeOff, 0.001, 0.999)).r;
+        float gC = texture2D(tDiffuse, wUv).g;
+        float bC = texture2D(tDiffuse, clamp(wUv - edgeOff, 0.001, 0.999)).b;
+        col = vec3(rC, gC, bC) * uTint;
 
-      vec4 tex = texture2D(tDiffuse, clamp(uv, 0.001, 0.999));
-      vec3 col = tex.rgb * uTint;
+        // Volumetric crepuscular moonlight god-ray shafts streaming down from Snell's window!
+        float rayCoord = uv.x * 9.5 + uv.y * 2.6;
+        float ray1 = pow(0.5 + 0.5 * sin(rayCoord + uTime * 0.75), 5.0);
+        float ray2 = pow(0.5 + 0.5 * sin(rayCoord * 1.7 - uTime * 1.1 + 1.4), 6.0);
+        float topFade = smoothstep(0.18, 0.98, uv.y);
+        float godRays = (ray1 * 0.65 + ray2 * 0.45) * topFade;
 
-      // Underwater depth absorption + subtle caustic shimmer
-      if (uUnderwater > 0.01) {
-        float caust = sin(uv.x * 42.0 + uTime * 3.2) * sin(uv.y * 36.0 - uTime * 2.4);
-        vec3 uwCol = col * vec3(0.42, 0.84, 0.94) + vec3(0.02, 0.09, 0.11) + max(0.0, caust) * vec3(0.03, 0.08, 0.09);
-        col = mix(col, uwCol, uUnderwater * 0.85);
+        // Crisp pelagic turquoise depth balance (preserves high visibility of sharks & seafloor!)
+        vec3 uwCol = col * vec3(0.62, 0.96, 1.04) + vec3(0.012, 0.055, 0.075);
+        uwCol += vec3(0.08, 0.20, 0.24) * godRays * 0.55;
+        col = mix(col, uwCol, uUnderwater * 0.88);
+      } else {
+        col = texture2D(tDiffuse, uv).rgb * uTint;
       }
 
       // Gentle cinematic contrast lift & warm-highlight / cool-shadow split tone
@@ -68,7 +81,7 @@ const CINEMATIC_GRADE_SHADER = {
       float dither = (hash12(gl_FragCoord.xy + fract(uTime) * 17.0) - 0.5) / 140.0;
       col += dither;
 
-      gl_FragColor = vec4(max(col, 0.0), tex.a);
+      gl_FragColor = vec4(max(col, 0.0), 1.0);
     }
   `,
 };
@@ -102,6 +115,10 @@ export class SceneManager {
     this.camPitch = 0.16;
     this.trauma = 0;
     this.underwaterBlend = 0;
+    this._airFogColor = new THREE.Color(0x0e1d30);
+    this._uwFogColor = new THREE.Color(0x062938);
+    this._fogBoostActive = false;
+    this._fogMult = 1.0;
     this._hatchBlend = 1; // 0 = inside egg, smoothly ramps 0->1 over 1.15s on emergence!
     this._wasEggMode = false;
     this._shadowFrustum = 175;
@@ -130,6 +147,8 @@ export class SceneManager {
         uMoonColor: { value: new THREE.Color(0xc2d8fa) },
         uTime: { value: 0 },
         uCloudTint: { value: new THREE.Color(0x284361) },
+        uUnderwater: { value: 0 },
+        uUwColor: { value: new THREE.Color(0x062838) },
       },
       vertexShader: /* glsl */ `
         varying vec3 vLocalDir;
@@ -146,6 +165,8 @@ export class SceneManager {
         uniform vec3 uMoonColor;
         uniform vec3 uCloudTint;
         uniform float uTime;
+        uniform float uUnderwater;
+        uniform vec3 uUwColor;
         varying vec3 vLocalDir;
 
         float hash(vec2 p) {
@@ -234,6 +255,17 @@ export class SceneManager {
             float maria = fbm(mUv * 1.4 + 2.3);
             vec3 moonFace = mix(vec3(0.76, 0.80, 0.86), vec3(1.05, 1.03, 0.98), smoothstep(0.32, 0.68, maria));
             col = mix(col, moonFace * 1.55, disc);
+          }
+
+          if (uUnderwater > 0.005) {
+            // Deep pelagic ocean backdrop behind everything underwater (eliminates any horizon sky-gap!)
+            vec3 uwDeep = uUwColor * 0.42;
+            vec3 uwMid = uUwColor * 1.15;
+            vec3 uwTop = mix(uUwColor * 1.45, uMoonColor * 0.32 + vec3(0.06, 0.24, 0.30), 0.45);
+            vec3 uwSky = d.y >= 0.0
+              ? mix(uwMid, uwTop, pow(clamp(d.y, 0.0, 1.0), 0.7))
+              : mix(uwMid, uwDeep, pow(clamp(-d.y, 0.0, 1.0), 0.6));
+            col = mix(col, uwSky, clamp(uUnderwater, 0.0, 1.0));
           }
 
           gl_FragColor = vec4(col, 1.0);
@@ -345,6 +377,11 @@ export class SceneManager {
     const b = BIOMES[biomeId] || BIOMES.florida_moonlight;
     this.biome = b;
     this.scene.background = new THREE.Color(b.skyTop);
+    this._airFogColor.setHex(b.fogColor);
+    this._uwFogColor.setHex(b.id === 'costa_rica_dawn' ? 0x10363e : b.id === 'galapagos_dusk' ? 0x092c3a : 0x062838);
+    if (this.skyMat?.uniforms?.uUwColor) {
+      this.skyMat.uniforms.uUwColor.value.copy(this._uwFogColor);
+    }
     this.scene.fog = new THREE.FogExp2(b.fogColor, b.fogDensity);
     this.baseFogDensity = b.fogDensity;
 
@@ -415,9 +452,15 @@ export class SceneManager {
   }
 
   setFogBoost(active, dt) {
-    const target = active ? this.baseFogDensity * 2.1 : this.baseFogDensity;
+    this._fogBoostActive = Boolean(active);
+    const targetMult = active ? 2.1 : 1.0;
+    this._fogMult += (targetMult - this._fogMult) * (1 - Math.exp(-1.5 * dt));
     if (this.scene.fog) {
-      this.scene.fog.density += (target - this.scene.fog.density) * (1 - Math.exp(-1.5 * dt));
+      const uw = this.underwaterBlend;
+      const airDensity = this.baseFogDensity * this._fogMult;
+      const uwDensity = 0.0066;
+      this.scene.fog.density = airDensity + (uwDensity - airDensity) * uw;
+      this.scene.fog.color.copy(this._airFogColor).lerp(this._uwFogColor, uw);
     }
   }
 
@@ -548,13 +591,13 @@ export class SceneManager {
       if (this._hatchBlend >= 1) this._wasEggMode = false;
     }
 
-    // First-person subterranean egg camera coordinates (strictly above terrain surface so never clips under sand!)
+    // First-person subterranean egg camera nestled at the bottom of the deep nest pit peering UP at the moonlit hole mouth!
     const eggPosX = actor.x;
     const eggPosZ = actor.z - 0.8;
     const eggGroundY = layout ? getBeachHeight(eggPosX, eggPosZ, layout) : actor.y;
     const eggPosY = Math.max(actor.y + 3.4, eggGroundY + 3.6);
     const eggLookX = actor.x + Math.sin(yaw) * 32;
-    const eggLookY = eggPosY + 2.2 + Math.sin(time * 2.2) * 0.25;
+    const eggLookY = eggPosY + 5.2 + Math.sin(time * 2.2) * 0.25;
     const eggLookZ = actor.z + Math.cos(yaw) * 32;
 
     if (eggMode) {
@@ -570,37 +613,50 @@ export class SceneManager {
       return;
     }
 
-    // Dynamic FOV kick for sprinting, swimming, seagull stoop-dive, and shark lunge!
+    // Dynamic FOV kick for sprinting, swimming, seagull kinetic stoop-dive, crab/raccoon/shark lunges!
     const isSprinting = actor.role === 'turtle' && (actor.state === TURTLE_STATE.SPRINT || actor.state === TURTLE_STATE.SWIM);
     const isDivingTurtle = actor.role === 'turtle' && actor.state === TURTLE_STATE.DIVE;
     const isDivingGull = actor.role === 'seagull' && actor.diving;
-    const targetFov = this.fovBase + (isDivingGull ? 11 : isSprinting ? 6.5 : isDivingTurtle ? 4.5 : 0);
+    const isSubmergedShark = actor.role === 'shark' && Boolean(actor.submerged);
+    const isLungingPred = actor.role !== 'turtle' && Boolean(actor.lunge);
+    const gullSpeed = actor.role === 'seagull' ? Math.hypot(actor.vx || 0, actor.vz || 0) : 0;
+    const targetFov =
+      this.fovBase +
+      (isDivingGull
+        ? Math.min(16, 8 + Math.max(0, gullSpeed - 90) * 0.085)
+        : isLungingPred
+          ? (actor.role === 'shark' ? 12 : 7.5)
+          : isSprinting
+            ? 6.5
+            : isDivingTurtle || isSubmergedShark
+              ? 4.5
+              : 0);
     if (Math.abs(targetFov - this.currentFov) > 0.04) {
       this.currentFov += (targetFov - this.currentFov) * (1 - Math.exp(-5.5 * safeDt));
       this.camera.fov = this.currentFov;
       this.camera.updateProjectionMatrix();
     }
 
-    let dist = 21.5;
-    let height = 9.2;
-    let lookAhead = 34;
+    let dist = isDivingTurtle ? 17.5 : 21.5;
+    let height = isDivingTurtle ? 3.2 : 9.2;
+    let lookAhead = isDivingTurtle ? 38 : 34;
 
     if (actor.role === 'seagull') {
-      dist = actor.diving ? 44 : 52;
-      height = actor.diving ? 17 : 23;
+      dist = actor.diving ? 40 : 48;
+      height = actor.diving ? 14 : 20;
       lookAhead = 95;
     } else if (actor.role === 'crab') {
-      dist = actor.burrowed ? 13 : 27;
-      height = actor.burrowed ? 6.8 : 12.5;
+      dist = actor.burrowed ? 8.5 : 27;
+      height = actor.burrowed ? 2.8 : 13.5;
       lookAhead = 46;
     } else if (actor.role === 'raccoon') {
-      dist = 40;
-      height = 18.5;
+      dist = 36;
+      height = 21.0;
       lookAhead = 56;
     } else if (actor.role === 'shark') {
-      dist = 52;
-      height = 24;
-      lookAhead = 76;
+      dist = isSubmergedShark ? 52 : 46;
+      height = isSubmergedShark ? 9.5 : 16.5;
+      lookAhead = 82;
     }
 
     const movingTurtle =
@@ -610,21 +666,37 @@ export class SceneManager {
     const bobAmp = movingTurtle ? (actor.state === TURTLE_STATE.SPRINT ? 0.42 : 0.26) : 0.04;
     const bob = actor.role === 'turtle' ? Math.sin(gaitPh * 2.0) * bobAmp * this.cameraBob : 0;
 
-    const desiredX = actor.x - Math.sin(yaw) * Math.cos(pitch * 0.5) * dist;
-    const desiredZ = actor.z - Math.cos(yaw) * Math.cos(pitch * 0.5) * dist;
-    const rawY = actor.y + height - Math.sin(pitch) * dist * 0.65 + bob;
+    // Consistent third-person vertical orbit: pitching DOWN (pitch > 0) orbits UP over your back to look cleanly down at prey!
+    const isBurrowedCrab = actor.role === 'crab' && Boolean(actor.burrowed);
+    const orbitPitchScale = actor.role === 'seagull' ? 0.72 : 0.52;
+    const groundAtActor = getBeachHeight(actor.x, actor.z, layout);
+    const baseActorY = isBurrowedCrab ? groundAtActor : actor.y;
 
-    // Terrain clearance check (3-point ray check prevents clipping into steep footprint rims when flipped!)
+    const horizDist = dist * Math.max(0.45, Math.cos(pitch * 0.55));
+    const desiredX = actor.x - Math.sin(yaw) * horizDist;
+    const desiredZ = actor.z - Math.cos(yaw) * horizDist;
+    const rawY = baseActorY + height + Math.sin(pitch) * dist * orbitPitchScale + bob;
+
+    // Terrain & dual-depth water clearance (burrowed crab skims sand; diving turtle/shark submerges cleanly below surface!)
     const groundAtCam = getBeachHeight(desiredX, desiredZ, layout);
-    const clearance = isDivingTurtle ? 2.4 : actor.role === 'turtle' ? 5.2 : 6.0;
+    const waterAtDesired = getWaterHeight(desiredX, desiredZ, time, layout);
+    const isSubmergedCam = isDivingTurtle || isSubmergedShark;
+    const clearance = isBurrowedCrab ? 1.8 : isSubmergedCam ? 2.2 : actor.role === 'turtle' ? 5.2 : 5.8;
     let desiredY = Math.max(rawY, groundAtCam + clearance);
 
-    if (!isDivingTurtle && actor.role !== 'seagull') {
+    if (isSubmergedCam && waterAtDesired > groundAtCam + 5.0) {
+      desiredY = Math.min(desiredY, Math.max(groundAtCam + clearance, waterAtDesired - 2.6));
+    } else if (actor.role === 'shark' && !isSubmergedShark) {
+      // Keep surface-prowling shark camera cleanly above wave crests (zero waterline strobe!)
+      desiredY = Math.max(desiredY, waterAtDesired + 3.2);
+    }
+
+    if (!isSubmergedCam && !isBurrowedCrab && actor.role !== 'seagull') {
       for (const frac of [0.35, 0.68]) {
         const mx = actor.x + (desiredX - actor.x) * frac;
         const mz = actor.z + (desiredZ - actor.z) * frac;
         const mGround = getBeachHeight(mx, mz, layout) + 3.6;
-        const mCamY = actor.y + 3.0 + (desiredY - (actor.y + 3.0)) * frac;
+        const mCamY = baseActorY + 3.0 + (desiredY - (baseActorY + 3.0)) * frac;
         if (mCamY < mGround) {
           desiredY += (mGround - mCamY) * 1.45;
         }
@@ -638,14 +710,12 @@ export class SceneManager {
     const targetPosZ = eggPosZ + (desiredZ - eggPosZ) * hatchEase;
 
     const lx = actor.x + Math.sin(yaw) * lookAhead;
-    // Fixed consistent pitch sign for ALL roles including Seagull (no inverted vertical look!)
-    const ly = actor.y + (actor.role === 'seagull' ? -14 - pitch * 58 : 2.6 - pitch * 18);
+    const ly = baseActorY + (actor.role === 'seagull' ? -12 - pitch * 84 : isBurrowedCrab ? 3.2 - pitch * 18 : 2.6 - pitch * 22);
     const lz = actor.z + Math.cos(yaw) * lookAhead;
     const targetLookX = eggLookX + (lx - eggLookX) * hatchEase;
     const targetLookY = eggLookY + (ly - eggLookY) * hatchEase;
     const targetLookZ = eggLookZ + (lz - eggLookZ) * hatchEase;
 
-    // Critically-damped exponential smoothing (softer camPos than camLook for weighted feel)
     const aPos = 1 - Math.exp(-9.5 * safeDt);
     const aLook = 1 - Math.exp(-13.5 * safeDt);
     this.camPos.x += (targetPosX - this.camPos.x) * aPos;
@@ -657,19 +727,46 @@ export class SceneManager {
     this.camLook.z += (targetLookZ - this.camLook.z) * aLook;
 
     this.camera.position.set(this.camPos.x + jx, this.camPos.y + jy, this.camPos.z);
-    this.camera.up.set(0, 1, 0);
+
+    // Subtle comfort-scaled bank roll for soaring/diving Laughing Gull; horizon-locked for ground/water!
+    if (actor.role === 'seagull') {
+      let yawErr = yaw - (actor.yaw || yaw);
+      while (yawErr > Math.PI) yawErr -= Math.PI * 2;
+      while (yawErr < -Math.PI) yawErr += Math.PI * 2;
+      const bank = Math.max(-0.085, Math.min(0.085, yawErr * 0.22)) * this.cameraBob;
+      this.camera.up.set(Math.sin(bank), Math.cos(bank), 0);
+    } else {
+      this.camera.up.set(0, 1, 0);
+    }
     this.camera.lookAt(this.camLook);
     this.skyMesh.position.copy(this.camera.position);
 
-    // Underwater refraction shader blend when turtle dives beneath surf
+    // Strict camera-submerged underwater transition (NEVER tints the sky above water!)
     const waterAtCam = getWaterHeight(this.camPos.x, this.camPos.z, time, layout);
-    const targetUW = isDivingTurtle || this.camPos.y < waterAtCam - 0.5 ? 1.0 : 0.0;
-    this.underwaterBlend += (targetUW - this.underwaterBlend) * (1 - Math.exp(-7.0 * safeDt));
+    const camSubmerged = this.camPos.y < waterAtCam - 0.35;
+    const targetUW = camSubmerged ? 1.0 : 0.0;
+    this.underwaterBlend += (targetUW - this.underwaterBlend) * (1 - Math.exp(-10.0 * safeDt));
+    if (this.scene.fog) {
+      const uw = this.underwaterBlend;
+      const airDensity = this.baseFogDensity * this._fogMult;
+      this.scene.fog.density = airDensity + (0.0066 - airDensity) * uw;
+      this.scene.fog.color.copy(this._airFogColor).lerp(this._uwFogColor, uw);
+    }
 
-    this._updateShadowAnchor(actor.x, actor.y, actor.z + (actor.role === 'turtle' ? 24 : 0));
+    // For flying Gull, project shadow frustum onto the beach AHEAD so swarm & terrain cast crisp shadows!
+    if (actor.role === 'seagull') {
+      const sx = actor.x + Math.sin(yaw) * 95;
+      const sz = actor.z + Math.cos(yaw) * 95;
+      this._updateShadowAnchor(sx, getBeachHeight(sx, sz, layout), sz);
+    } else {
+      this._updateShadowAnchor(actor.x, actor.y, actor.z + (actor.role === 'turtle' ? 24 : 0));
+    }
   }
 
   render(time = 0) {
+    if (this.skyMat?.uniforms?.uUnderwater) {
+      this.skyMat.uniforms.uUnderwater.value = this.underwaterBlend;
+    }
     if (this.gradePass) {
       this.gradePass.uniforms.uTime.value = time;
       this.gradePass.uniforms.uUnderwater.value = this.underwaterBlend;

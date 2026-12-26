@@ -202,6 +202,10 @@
                 </select>
               </div>
               <label class="toggle-line">
+                <input type="checkbox" id="setting-chaos" checked />
+                <span>Beach Mines &amp; Artillery (Normandy Chaos)</span>
+              </label>
+              <label class="toggle-line">
                 <input type="checkbox" id="setting-voice-detect" checked />
                 <span>Predator Voice Detection ("Whisper or Die")</span>
               </label>
@@ -333,13 +337,21 @@
 
         <!-- Predator Meters -->
         <div id="hud-pred-meters" class="hud-meters hidden">
-          <div class="meter-row">
+          <div id="row-pred-belly" class="meter-row">
             <span>BELLY</span>
             <div id="belly-pips" class="belly-pips">
               <span class="pip"></span>
               <span class="pip"></span>
               <span class="pip"></span>
             </div>
+          </div>
+          <div id="row-pred-quota" class="meter-row hidden">
+            <span id="pred-quota-label">HUNT QUOTA 0/20</span>
+            <div class="meter-track"><div id="bar-pred-quota" class="meter-fill"></div></div>
+          </div>
+          <div id="row-pred-gauge" class="meter-row hidden">
+            <span id="pred-gauge-label">STRIKE ALTITUDE</span>
+            <div class="meter-track"><div id="bar-pred-gauge" class="meter-fill teal"></div></div>
           </div>
           <div id="hud-pred-status" class="mono-tag">READY TO HUNT</div>
         </div>

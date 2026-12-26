@@ -99,16 +99,19 @@ test.describe('THE BOIL — Real Browser WebGL2 & Multiplayer E2E Suite', () => 
     expect(pageErrors).toEqual([]);
   });
 
-  test('plays Solo Laughing Gull predator with stoop-dive, screech ability, and belly pips HUD', async ({ page }) => {
+  test('plays Solo Laughing Gull predator with stoop-dive, screech ability, clean predator HUD, and zero errors', async ({ page }) => {
     const pageErrors = [];
     page.on('pageerror', (err) => pageErrors.push(err.message));
 
     await page.goto(APP_URL);
+    await page.waitForFunction(() => Boolean(window.__BOIL_APP__?.assets?.models?.beachMine), { timeout: 15_000 });
     await page.click('#btn-solo');
     await page.click('[data-solo-role="seagull"]');
 
     await expect(page.locator('#hud-pred-meters')).toBeVisible();
-    await expect(page.locator('#belly-pips')).toBeVisible();
+    await expect(page.locator('#row-pred-quota')).toBeVisible();
+    await expect(page.locator('#row-pred-gauge')).toBeVisible();
+    await expect(page.locator('.chirp-hints')).toBeHidden();
     await page.keyboard.press('KeyQ'); // Gull Screech
     await page.waitForTimeout(300);
 
@@ -127,7 +130,7 @@ test.describe('THE BOIL — Real Browser WebGL2 & Multiplayer E2E Suite', () => 
     const mobilePage = await mobileCtx.newPage();
 
     try {
-      await hostPage.goto('/');
+      await hostPage.goto(APP_URL);
       await hostPage.fill('#player-name-input', 'HostPC');
       await hostPage.click('#btn-host');
       await expect(hostPage.locator('#screen-lobby')).toBeVisible();

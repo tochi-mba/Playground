@@ -225,6 +225,9 @@ export class TurtleSwarmRenderer {
     this._heroTuckBlend = 0;
     this._heroFlipBlend = 0;
     this._heroSwimBlend = 0;
+    this._heroDiveBlend = 0;
+    this._heroVelY = 0;
+    this._heroTurnRate = 0;
     this._heroWetness = 0.85;
     this._heroPos = new THREE.Vector3();
     this._heroYaw = 0;
@@ -550,9 +553,13 @@ export class TurtleSwarmRenderer {
     this._lastHeroTime = time;
 
     // Smooth visual pose tracking (eliminates any micro-step jitter from network snapshots!)
+    const prevPosY = this._heroPos.y;
+    const prevYaw = this._heroYaw;
     if (!this._heroInit) {
       this._heroPos.set(actor.x, actor.y, actor.z);
       this._heroYaw = actor.yaw;
+      this._heroVelY = 0;
+      this._heroTurnRate = 0;
       this._heroInit = true;
     } else {
       const aPos = 1 - Math.exp(-20 * dt);
@@ -563,10 +570,18 @@ export class TurtleSwarmRenderer {
       while (dy > Math.PI) dy -= Math.PI * 2;
       while (dy < -Math.PI) dy += Math.PI * 2;
       this._heroYaw += dy * (1 - Math.exp(-16 * dt));
+
+      const instVy = Number.isFinite(actor.vy) && Math.abs(actor.vy) > 0.1 ? actor.vy : (this._heroPos.y - prevPosY) / dt;
+      this._heroVelY += (instVy - this._heroVelY) * (1 - Math.exp(-10 * dt));
+      let dTurn = this._heroYaw - prevYaw;
+      while (dTurn > Math.PI) dTurn -= Math.PI * 2;
+      while (dTurn < -Math.PI) dTurn += Math.PI * 2;
+      this._heroTurnRate += ((dTurn / dt) - this._heroTurnRate) * (1 - Math.exp(-9 * dt));
     }
 
     const st = actor.state;
     const isSwim = st === TURTLE_STATE.SWIM || st === TURTLE_STATE.DIVE;
+    const isDive = st === TURTLE_STATE.DIVE;
     const isFlip = st === TURTLE_STATE.FLIPPED;
     const isTuck = st === TURTLE_STATE.TUCK;
     const isMoving =
@@ -581,6 +596,7 @@ export class TurtleSwarmRenderer {
     this._heroTuckBlend += ((isTuck ? 1 : 0) - this._heroTuckBlend) * blendFast;
     this._heroFlipBlend += ((isFlip ? 1 : 0) - this._heroFlipBlend) * (1 - Math.exp(-8 * dt));
     this._heroSwimBlend += ((isSwim ? 1 : 0) - this._heroSwimBlend) * (1 - Math.exp(-6 * dt));
+    this._heroDiveBlend += ((isDive ? 1 : 0) - this._heroDiveBlend) * (1 - Math.exp(-6 * dt));
 
     // Dynamic wetness clearcoat & roughness sheen (glossy wet coming out of nest or surf!)
     const wave = getWaveState(time, this._heroPos.x);
@@ -594,17 +610,19 @@ export class TurtleSwarmRenderer {
       this.heroMat.clearcoatRoughness = 0.52 - this._heroWetness * 0.24;
     }
 
-    // Continuous accumulated gait phase (ZERO sprint-toggle phase snaps!)
+    // Continuous accumulated gait phase: brisk crawl on sand, majestic powerful figure-8 strokes underwater!
     const speedMag = Math.hypot(actor.vx || 0, actor.vz || 0);
     const phaseRate = isFlip
       ? 13.0
-      : isMoving
-        ? Math.max(4.5, speedMag * 0.56)
-        : 1.2;
+      : isSwim
+        ? Math.max(3.6, Math.min(7.2, 3.2 + speedMag * 0.14))
+        : isMoving
+          ? Math.max(4.5, speedMag * 0.56)
+          : 1.2;
     this._heroPhase += dt * phaseRate;
     const ph = this._heroPhase;
 
-    // Terrain normal alignment + buoyant wave pitch
+    // Terrain normal alignment + dynamic velocity-coupled dive/ascend pitch + fluid underwater banking!
     if (isSwim || !activeLayout) {
       this._tmpVec.set(0, 1, 0);
     } else {
@@ -616,15 +634,18 @@ export class TurtleSwarmRenderer {
 
     const crawlRoll = isMoving && !isSwim ? Math.sin(ph) * 0.095 : 0;
     const crawlYawSway = isMoving && !isSwim ? Math.cos(ph) * 0.055 : 0;
-    const swimHeavePitch = isSwim ? Math.cos(ph) * 0.09 + (st === TURTLE_STATE.DIVE ? 0.34 : 0) : 0;
+    const swimBank = Math.max(-0.52, Math.min(0.52, -this._heroTurnRate * 0.42)) * this._heroSwimBlend;
+    // Nose pitches gracefully downward when plunging (vy < 0), glides sleekly at depth, noses up on ascent (vy > 0)!
+    const velPitch = Math.max(-0.46, Math.min(0.62, -this._heroVelY * 0.042));
+    const swimHeavePitch = (Math.cos(ph) * 0.11 + velPitch + this._heroDiveBlend * 0.12) * this._heroSwimBlend;
     const flipRoll = this._heroFlipBlend * (Math.PI + Math.sin(time * 11) * 0.25);
 
-    this._eulerLocal.set(swimHeavePitch, crawlYawSway, crawlRoll + flipRoll, 'YXZ');
+    this._eulerLocal.set(swimHeavePitch, crawlYawSway, crawlRoll + swimBank + flipRoll, 'YXZ');
     this._qLocal.setFromEuler(this._eulerLocal);
 
     const heaveY = isMoving
       ? isSwim
-        ? Math.sin(ph - 0.5) * 0.22
+        ? Math.sin(ph - 0.55) * 0.34
         : Math.abs(Math.sin(ph)) * 0.12
       : Math.sin(ph) * 0.02;
 
@@ -639,9 +660,11 @@ export class TurtleSwarmRenderer {
     const { head, flipL, flipR, rearL, rearR, tail } = this.heroGroup.userData;
     const tuck = this._heroTuckBlend;
     const swim = this._heroSwimBlend;
+    const dive = this._heroDiveBlend;
 
     if (flipL && flipR) {
-      // Land: alternating diagonal reach-plant-pull; Water: synchronized figure-8 bird-flight!
+      // Land: alternating diagonal reach-plant-pull;
+      // Underwater: sweeping synchronous figure-8 sea-turtle bird-flight with hydrofoil twist!
       const phL = ph + (1 - swim) * Math.PI;
       const phR = ph;
       const landL = Math.sin(phL) + 0.28 * Math.sin(2 * phL - 0.6);
@@ -651,26 +674,28 @@ export class TurtleSwarmRenderer {
       const flipKickL = this._heroFlipBlend * Math.sin(ph * 1.4) * 0.65;
       const flipKickR = this._heroFlipBlend * Math.sin(ph * 1.4 + 2.3) * 0.65;
 
-      const sweepL = (landL * 0.58 * (1 - swim) + Math.cos(ph) * 0.48 * swim) * active + flipKickL;
-      const sweepR = (landR * 0.58 * (1 - swim) + Math.cos(ph) * 0.48 * swim) * active + flipKickR;
+      const wingAmp = 1.0 + dive * 0.24;
+      const sweepL = (landL * 0.58 * (1 - swim) + Math.cos(ph) * 0.62 * wingAmp * swim) * active + flipKickL;
+      const sweepR = (landR * 0.58 * (1 - swim) + Math.cos(ph) * 0.62 * wingAmp * swim) * active + flipKickR;
 
-      const liftL = (Math.max(0, Math.cos(phL)) * 0.34 * (1 - swim) + Math.sin(ph) * 0.66 * swim) * active + flipKickL * 0.6;
-      const liftR = (Math.max(0, Math.cos(phR)) * 0.34 * (1 - swim) + Math.sin(ph) * 0.66 * swim) * active + flipKickR * 0.6;
+      const liftL = (Math.max(0, Math.cos(phL)) * 0.34 * (1 - swim) + Math.sin(ph) * 0.86 * wingAmp * swim) * active + flipKickL * 0.6;
+      const liftR = (Math.max(0, Math.cos(phR)) * 0.34 * (1 - swim) + Math.sin(ph) * 0.86 * wingAmp * swim) * active + flipKickR * 0.6;
 
-      const twistL = (Math.cos(phL) * 0.22 * (1 - swim) + Math.cos(ph) * 0.42 * swim) * active;
-      const twistR = (Math.cos(phR) * 0.22 * (1 - swim) + Math.cos(ph) * 0.42 * swim) * active;
+      const twistL = (Math.cos(phL) * 0.22 * (1 - swim) + Math.cos(ph + 0.35) * 0.56 * swim) * active;
+      const twistR = (Math.cos(phR) * 0.22 * (1 - swim) + Math.cos(ph + 0.35) * 0.56 * swim) * active;
 
       flipL.rotation.set(twistL * (1 - tuck), (-sweepL) * (1 - tuck) + tuck * 0.72, (-liftL) * (1 - tuck));
       flipR.rotation.set(twistR * (1 - tuck), (sweepR) * (1 - tuck) - tuck * 0.72, (liftR) * (1 - tuck));
     }
 
     if (rearL && rearR) {
-      // Rear paddles alternate diagonally opposite front flippers on land, trail cleanly as rudders in water!
+      // Rear paddles alternate on land, tuck smoothly backward as twin steering rudders while diving!
       const active = isMoving ? 1.0 : 0.0;
-      const rSweepL = (Math.sin(ph) * 0.38 * (1 - swim) + Math.sin(ph * 0.5) * 0.14 * swim) * active;
-      const rSweepR = (Math.sin(ph + Math.PI) * 0.38 * (1 - swim) - Math.sin(ph * 0.5) * 0.14 * swim) * active;
-      rearL.rotation.set(0, -rSweepL * (1 - tuck) + tuck * 0.35, -Math.max(0, Math.cos(ph)) * 0.18 * (1 - swim) * active);
-      rearR.rotation.set(0, rSweepR * (1 - tuck) - tuck * 0.35, Math.max(0, Math.cos(ph + Math.PI)) * 0.18 * (1 - swim) * active);
+      const rudderYaw = Math.max(-0.35, Math.min(0.35, this._heroTurnRate * 0.25)) * swim;
+      const rSweepL = (Math.sin(ph) * 0.38 * (1 - swim) + (-0.28 + Math.sin(ph * 0.5) * 0.08 + rudderYaw) * swim) * active;
+      const rSweepR = (Math.sin(ph + Math.PI) * 0.38 * (1 - swim) + (-0.28 - Math.sin(ph * 0.5) * 0.08 - rudderYaw) * swim) * active;
+      rearL.rotation.set(swim * 0.14, -rSweepL * (1 - tuck) + tuck * 0.35, -Math.max(0, Math.cos(ph)) * 0.18 * (1 - swim) * active);
+      rearR.rotation.set(swim * 0.14, rSweepR * (1 - tuck) - tuck * 0.35, Math.max(0, Math.cos(ph + Math.PI)) * 0.18 * (1 - swim) * active);
     }
 
     if (head && head.userData.restPos) {

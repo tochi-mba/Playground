@@ -365,9 +365,10 @@ def generate_sprites():
     mist_sprite = np.stack([np.ones_like(mist_a), np.ones_like(mist_a), np.ones_like(mist_a), np.clip(mist_a, 0, 1)], axis=-1)
     save_png(os.path.join(OUT_DIR, "particle_mist.png"), mist_sprite, is_data=False)
 
-    # 3) Soft feathered gull-silhouette shadow decal (256x256 RGBA)
+    # 3) Soft feathered gull-silhouette shadow decal (256x256 RGBA, head at +Z / gy=+1 so shadow flies HEAD-FIRST!)
     G = 256
-    gy, gx = np.mgrid[-1:1:complex(G), -1:1:complex(G)].astype(np.float32)
+    gy_raw, gx = np.mgrid[-1:1:complex(G), -1:1:complex(G)].astype(np.float32)
+    gy = -gy_raw  # flip so head points along Three.js +Z when mapped onto PlaneGeometry.rotateX(-PI/2)!
     # Body oval (along gy = forward/back)
     body = np.exp(-((gx / 0.13) ** 2 + ((gy + 0.04) / 0.40) ** 2) * 2.2)
     # Swept gull wings curving slightly back toward tips

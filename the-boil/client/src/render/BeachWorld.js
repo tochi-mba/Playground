@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { WORLD, BIOMES, TURTLE_STATE } from '@shared/constants.js';
-import { getBeachHeight, getBeachNormal, getWaveState } from '@shared/terrain.js';
+import { getBeachHeight, getWaveState } from '@shared/terrain.js';
+import { buildBeachProps } from './BeachProps.js';
 
 /**
  * Builds the 1:1 heightfield beach terrain using a real shadow-receiving MeshPhysicalMaterial
@@ -22,7 +23,10 @@ export class BeachWorld {
     this.sandShader = null;
     this.waterMat = null;
     this.seaOatShader = null;
+    this.kelpShader = null;
     this.seaweedMeshes = [];
+    this.driftwoodMeshes = [];
+    this.mineMeshes = [];
     this.lanternLights = [];
     this.lanternBulbs = [];
     this.lanternCones = [];
@@ -56,12 +60,15 @@ export class BeachWorld {
       this.group.remove(child);
     }
     this.seaweedMeshes = [];
+    this.driftwoodMeshes = [];
+    this.mineMeshes = [];
     this.lanternLights = [];
     this.lanternBulbs = [];
     this.lanternCones = [];
     this.sargassumItems = [];
     this.sandShader = null;
     this.seaOatShader = null;
+    this.kelpShader = null;
 
     this.layout = layout;
     this.biome = BIOMES[biomeId] || BIOMES.florida_moonlight;
@@ -72,21 +79,14 @@ export class BeachWorld {
 
     this._buildTerrainMesh();
     this._buildOceanSurf();
-    this._buildNestMarkers();
-    this._buildDriftwood();
-    this._buildSeaweed();
-    this._buildSeaOatsInstanced();
-    this._buildBurrows();
-    this._buildLanterns();
-    this._buildRocks();
-    this._buildSargassumGoal();
+    buildBeachProps(this);
   }
 
   _buildTerrainMesh() {
-    const segX = 156;
-    const segZ = 144;
-    const w = WORLD.MAX_X - WORLD.MIN_X + 240;
-    const d = WORLD.MAX_Z - WORLD.MIN_Z + 180;
+    const segX = 160;
+    const segZ = 172;
+    const w = WORLD.MAX_X - WORLD.MIN_X + 560;
+    const d = WORLD.MAX_Z - WORLD.MIN_Z + 740;
     const geo = new THREE.PlaneGeometry(w, d, segX, segZ);
     geo.rotateX(-Math.PI / 2);
 
@@ -94,7 +94,7 @@ export class BeachWorld {
     const aoArr = new Float32Array(pos.count);
     for (let i = 0; i < pos.count; i++) {
       const wx = pos.getX(i);
-      const wz = pos.getZ(i) + 30;
+      const wz = pos.getZ(i) + 300;
       pos.setZ(i, wz);
       const y = getBeachHeight(wx, wz, this.layout);
       pos.setY(i, y);
@@ -141,6 +141,7 @@ export class BeachWorld {
       uHasSandMaps: { value: sandAlbedo ? 1.0 : 0.0 },
     };
 
+    this.sandMat.customProgramCacheKey = () => 'boil_sand_v2';
     this.sandMat.onBeforeCompile = (shader) => {
       Object.assign(shader.uniforms, uniforms);
       shader.vertexShader = shader.vertexShader
@@ -220,6 +221,9 @@ export class BeachWorld {
           float wetWave = sin(vSandWorldPos.x * 0.014 + 0.6) * 12.0 + (sandNoise(vSandWorldPos.xz * 0.025) - 0.5) * 14.0;
           float wetEdge = uSwashZ - 28.0 + wetWave;
           float wetness = smoothstep(wetEdge - 32.0, wetEdge + 26.0, vSandWorldPos.z);
+          // Submerged seafloor is UNDER water (no air-water mirror film -> matte sandy ripples + bright caustics!)
+          float submerged = smoothstep(uSwashZ + 6.0, uSwashZ + 38.0, vSandWorldPos.z);
+          float airWetFilm = wetness * (1.0 - submerged);
 
           // Sample crisp 1024x1024 flipper track indentation + subtle raised rim darkening
           vec2 tUv = clamp(vTrackUv, 0.001, 0.999);
@@ -233,13 +237,21 @@ export class BeachWorld {
           vec3 sandAlbedo = biomeTint * sandTex * macroVar * vCavity;
           sandAlbedo *= (1.0 - abs(trackIndent) * 0.24);
 
-          // Underwater caustic dappling past the swash line
-          if (vSandWorldPos.z > uSwashZ + 12.0) {
-            float c1 = sin(vSandWorldPos.x * 0.14 + uTime * 1.8) * cos(vSandWorldPos.z * 0.16 - uTime * 1.5);
-            float c2 = sin((vSandWorldPos.x - vSandWorldPos.z) * 0.11 + uTime * 2.1);
-            float caust = max(0.0, (c1 + c2) * 0.5);
-            float subDepth = smoothstep(uSwashZ + 12.0, uSwashZ + 70.0, vSandWorldPos.z);
-            sandAlbedo += uMoonColor * caust * subDepth * 0.09;
+          // Vivid dual-layer refractive underwater caustic filaments dancing across submerged seafloor sand!
+          if (vSandWorldPos.z > uSwashZ + 4.0) {
+            vec2 p1 = vSandWorldPos.xz * 0.085 + vec2(uTime * 0.65, -uTime * 0.82);
+            vec2 p2 = (mat2(0.76, -0.65, 0.65, 0.76) * vSandWorldPos.xz) * 0.115 + vec2(-uTime * 0.78, -uTime * 0.54);
+            float wA = sin(p1.x + sin(p1.y * 1.15 + uTime * 0.9));
+            float wB = sin(p1.y + cos(p1.x * 1.10 - uTime * 0.7));
+            float wC = sin(p2.x + cos(p2.y * 1.25 - uTime * 1.1));
+            float wD = sin(p2.y + sin(p2.x * 1.05 + uTime * 0.8));
+            float ridge1 = pow(1.0 - abs(wA * 0.5 + wB * 0.5), 4.5);
+            float ridge2 = pow(1.0 - abs(wC * 0.5 + wD * 0.5), 4.5);
+            float caust = clamp((ridge1 + ridge2) * 0.72, 0.0, 1.4);
+            float subFadeIn = smoothstep(uSwashZ + 4.0, uSwashZ + 46.0, vSandWorldPos.z);
+            float deepFade = smoothstep(-46.0, -7.0, vSandWorldPos.y);
+            vec3 caustTint = mix(vec3(0.32, 0.86, 0.92), uMoonColor, 0.45);
+            sandAlbedo += caustTint * caust * subFadeIn * deepFade * 0.48;
           }
 
           // Dawn Scorch Sunline warm heat band creeping seaward from dunes
@@ -260,8 +272,8 @@ export class BeachWorld {
             float rFar = texture2D(roughnessMap, (mat2(0.84, -0.54, 0.54, 0.84) * vSandWorldPos.xz) * 0.0053).g;
             roughnessFactor *= mix(rNear, rFar, 0.35);
           #endif
-          // Dry sand stays genuinely matte powdery (0.82..0.96); wet swash drops cleanly to mirror-wet (0.12)
-          roughnessFactor = mix(clamp(roughnessFactor, 0.78, 0.96), 0.13, wetness);
+          // Dry sand & submerged seafloor stay genuinely matte (0.80..0.96); ONLY exposed wet swash in air is mirror-wet!
+          roughnessFactor = mix(clamp(roughnessFactor, 0.78, 0.96), 0.14, airWetFilm);
           `
         )
         .replace(
@@ -269,7 +281,7 @@ export class BeachWorld {
           /* glsl */ `
           #include <lights_physical_fragment>
           #ifdef USE_CLEARCOAT
-            float wetFilm = smoothstep(0.32, 0.95, wetness);
+            float wetFilm = smoothstep(0.28, 0.95, airWetFilm);
             material.clearcoat = wetFilm * 0.92;
             material.clearcoatRoughness = mix(0.65, 0.08, wetFilm);
           #endif
@@ -309,7 +321,8 @@ export class BeachWorld {
   }
 
   _buildOceanSurf() {
-    const geo = new THREE.PlaneGeometry(1800, 620, 180, 100);
+    // Huge deep-horizon ocean plane (z = +90 .. +2290) so the water ceiling NEVER ends in sight underwater!
+    const geo = new THREE.PlaneGeometry(3400, 2200, 190, 140);
     geo.rotateX(-Math.PI / 2);
     this.waterGeo = geo;
 
@@ -318,6 +331,7 @@ export class BeachWorld {
     this.waterMat = new THREE.ShaderMaterial({
       transparent: true,
       depthWrite: false,
+      side: THREE.DoubleSide,
       uniforms: {
         uTime: { value: 0 },
         uSwashZ: { value: 210 },
@@ -360,7 +374,7 @@ export class BeachWorld {
 
         void main() {
           vec3 p = position;
-          float wz = p.z + 410.0;
+          float wz = p.z + 1190.0;
           float wx = p.x;
           float swashOff = sin(wx * 0.011 + uTime * 0.31) * 10.0;
           float localSwash = uSwashZ + swashOff;
@@ -463,6 +477,39 @@ export class BeachWorld {
 
           vec3 V = normalize(cameraPosition - vWorldPos);
           vec3 L = normalize(uMoonDir);
+
+          // UNDERWATER OCEAN CEILING (gl_FrontFacing == false):
+          // Renders photorealistic Snell's Window moonlight portal, TIR wave ripples & glowing overhead surf foam!
+          if (!gl_FrontFacing) {
+            vec3 Nu = -N;
+            float ndvU = max(dot(Nu, V), 0.0);
+            // Snell's refraction window (~48.6° critical cone where sky & moonlight pierce the ceiling!)
+            float snell = smoothstep(0.28, 0.84, ndvU);
+            float rippleGlint = pow(max(dot(reflect(-V, Nu), L), 0.0), 18.0) * 1.35;
+            vec3 tirDeep = mix(uDeepColor * 0.75, uShallowColor * 0.82, clamp(vCrest * 0.7 + 0.25, 0.0, 1.0));
+            vec3 snellSky = mix(uShallowColor * 1.25, uMoonColor * 1.15 + vec3(0.18, 0.48, 0.55), 0.62);
+            vec3 uwCol = mix(tirDeep, snellSky, snell);
+            uwCol += uMoonColor * rippleGlint * (0.45 + 0.55 * snell);
+
+            // Glowing translucent whitewater underside when waves break right above your shell!
+            float uwFoam = 0.0;
+            if (uHasFoamMap > 0.5) {
+              vec2 fUv = vWorldPos.xz * 0.020 + vec2(0.02 * uTime, -0.05 * uTime);
+              uwFoam = texture2D(uFoamMap, fUv).r;
+            }
+            float overheadBreak = exp(-pow((vWorldPos.z - uBreakZ) / 24.0, 2.0)) * (0.42 + uwFoam * 0.58);
+            uwCol = mix(uwCol, uFoamColor * vec3(0.68, 0.92, 0.96), clamp(overheadBreak * 0.78, 0.0, 0.85));
+
+            float distU = length(cameraPosition - vWorldPos);
+            float uwFog = 1.0 - exp(-0.0066 * 0.0066 * distU * distU);
+            uwCol = mix(uwCol, vec3(0.024, 0.157, 0.220), clamp(uwFog, 0.0, 1.0));
+
+            gl_FragColor = vec4(uwCol, 0.94);
+            #include <tonemapping_fragment>
+            #include <colorspace_fragment>
+            return;
+          }
+
           vec3 H = normalize(L + V);
 
           // Beer-Lambert coastal depth absorption: translucent turquoise shallows -> deep oceanic indigo
@@ -504,10 +551,12 @@ export class BeachWorld {
           vec3 foamLit = uFoamColor * (0.68 + 0.35 * max(dot(N, L), 0.0));
           vec3 col = mix(waterCol, foamLit, totalFoam);
 
-          // ZERO-SEAM feathered alpha: smoothly fades from 0.0 right at shoreline to opaque deep sea!
+          // ZERO-SEAM Fresnel-balanced transparency: look steeply down into clear reef water to see Shark & swimmers,
+          // while grazing angles reflect rich moonlit ocean!
           float edgeFade = smoothstep(-2.0, 18.0, dEdge);
-          float depthAlpha = mix(0.0, 0.96, edgeFade * clamp(0.45 + depthT * 0.85, 0.0, 1.0));
-          float alpha = clamp(max(depthAlpha, totalFoam * smoothstep(-2.0, 3.0, dEdge) * 0.92), 0.0, 0.98);
+          float viewAlpha = mix(0.56, 0.94, clamp(fresnel * 1.1 + depthT * 0.25, 0.0, 1.0));
+          float depthAlpha = mix(0.0, viewAlpha, edgeFade * clamp(0.45 + depthT * 0.85, 0.0, 1.0));
+          float alpha = clamp(max(depthAlpha, totalFoam * smoothstep(-2.0, 3.0, dEdge) * 0.92), 0.0, 0.96);
 
           float dist = length(cameraPosition - vWorldPos);
           float fogFactor = 1.0 - exp(-uFogDensity * uFogDensity * dist * dist);
@@ -522,393 +571,6 @@ export class BeachWorld {
 
     this.waterMesh = new THREE.Mesh(geo, this.waterMat);
     this.group.add(this.waterMesh);
-  }
-
-  _buildNestMarkers() {
-    const tex = this.assets?.textures || {};
-    const eggModel = this.assets?.models?.eggshellHalf || null;
-    const shellMat = new THREE.MeshStandardMaterial({
-      color: 0xf0e4ce,
-      map: tex.eggshellAlbedo || null,
-      normalMap: tex.eggshellNormal || null,
-      normalScale: new THREE.Vector2(0.8, 0.8),
-      roughness: 0.78,
-      metalness: 0.0,
-      side: THREE.DoubleSide,
-      vertexColors: Boolean(eggModel),
-    });
-
-    for (const nest of this.layout.nests) {
-      for (let k = 0; k < 7; k++) {
-        const a = (k / 7) * Math.PI * 2 + nest.id * 1.1;
-        const r = nest.radius * (0.48 + (k % 3) * 0.22);
-        const sx = nest.x + Math.cos(a) * r;
-        const sz = nest.z + Math.sin(a) * r;
-        let m;
-        if (eggModel) {
-          m = eggModel.clone(true);
-          m.traverse((c) => {
-            if (c.isMesh) {
-              c.material = shellMat;
-              c.castShadow = true;
-              c.receiveShadow = true;
-            }
-          });
-          m.scale.setScalar(0.52 + (k % 3) * 0.08);
-        } else {
-          m = new THREE.Mesh(new THREE.SphereGeometry(1.3, 10, 8, 0, Math.PI * 1.5, 0, Math.PI * 0.65), shellMat);
-        }
-        m.position.set(sx, getBeachHeight(sx, sz, this.layout) - 0.1, sz);
-        m.rotation.set(0.35 + (k % 3) * 0.4, a, (k % 2) * 0.7);
-        this.group.add(m);
-      }
-    }
-  }
-
-  _buildDriftwood() {
-    const tex = this.assets?.textures || {};
-    const model = this.assets?.models?.driftwood || null;
-    const mat = new THREE.MeshStandardMaterial({
-      color: 0xffffff,
-      map: tex.driftwoodAlbedo || null,
-      normalMap: tex.driftwoodNormal || null,
-      normalScale: new THREE.Vector2(1.4, 1.4),
-      roughnessMap: tex.driftwoodRoughness || null,
-      roughness: 0.94,
-      metalness: 0.0,
-      envMapIntensity: 0.35,
-      vertexColors: Boolean(model),
-    });
-
-    for (const d of this.layout.driftwoods) {
-      let mesh;
-      if (model) {
-        mesh = model.clone(true);
-        mesh.traverse((c) => {
-          if (c.isMesh) {
-            c.material = mat;
-            c.castShadow = true;
-            c.receiveShadow = true;
-          }
-        });
-        mesh.scale.set(d.len, d.radius, d.radius);
-      } else {
-        const geo = new THREE.CylinderGeometry(d.radius * 0.78, d.radius, d.len, 12, 1);
-        geo.rotateZ(Math.PI / 2);
-        mesh = new THREE.Mesh(geo, mat);
-        mesh.castShadow = true;
-        mesh.receiveShadow = true;
-      }
-      const y = getBeachHeight(d.x, d.z, this.layout) + d.radius * 0.34;
-      mesh.position.set(d.x, y, d.z);
-      mesh.rotation.y = -d.rot;
-      mesh.rotation.z = ((d.id % 3) - 1) * 0.04;
-      this.group.add(mesh);
-    }
-  }
-
-  _buildSeaweed() {
-    const model = this.assets?.models?.seaweedClump || null;
-    const tex = this.assets?.textures || {};
-    const mat = new THREE.MeshStandardMaterial({
-      color: 0xffffff,
-      normalMap: tex.driftwoodNormal || null,
-      normalScale: new THREE.Vector2(0.32, 0.32),
-      roughness: 0.78,
-      metalness: 0.0,
-      envMapIntensity: 0.28,
-      vertexColors: Boolean(model),
-    });
-
-    const up = new THREE.Vector3(0, 1, 0);
-    const nVec = new THREE.Vector3();
-    const qSlope = new THREE.Quaternion();
-    const qYaw = new THREE.Quaternion();
-
-    for (const sw of this.layout.seaweeds) {
-      const grp = new THREE.Group();
-      const baseH = getBeachHeight(sw.x, sw.z, this.layout);
-      const norm = getBeachNormal(sw.x, sw.z, this.layout);
-      nVec.set(norm.x, norm.y, norm.z).normalize();
-      qSlope.setFromUnitVectors(up, nVec);
-      qYaw.setFromAxisAngle(up, sw.rot);
-      grp.position.set(sw.x, baseH - 0.18, sw.z);
-      grp.quaternion.copy(qSlope).multiply(qYaw);
-
-      if (model) {
-        const inst = model.clone(true);
-        inst.traverse((c) => {
-          if (c.isMesh) {
-            c.material = mat;
-            c.castShadow = true;
-            c.receiveShadow = true;
-          }
-        });
-        inst.scale.set(sw.radius * 0.92, sw.radius * 0.34, sw.radius * 0.92);
-        grp.add(inst);
-      } else {
-        const frondGeo = new THREE.SphereGeometry(sw.radius * 0.55, 8, 5);
-        frondGeo.scale(1.4, 0.22, 0.9);
-        const m = new THREE.Mesh(frondGeo, mat);
-        m.receiveShadow = true;
-        grp.add(m);
-      }
-      this.group.add(grp);
-      this.seaweedMeshes.push({ data: sw, mesh: grp });
-    }
-  }
-
-  _buildSeaOatsInstanced() {
-    // Single InstancedMesh of ~1,400 slender arching coastal dune grass blades with GPU wind-gust shader!
-    const segs = 5;
-    const bladeGeo = new THREE.PlaneGeometry(1.1, 28, 1, segs);
-    bladeGeo.translate(0, 14, 0);
-    const bp = bladeGeo.attributes.position;
-    for (let i = 0; i < bp.count; i++) {
-      const y = bp.getY(i);
-      const t = y / 28;
-      // Taper cleanly to a pointed feathery grass tip and arch naturally outward!
-      const taper = Math.pow(Math.max(0.05, 1.0 - t * 0.92), 0.72);
-      bp.setX(i, bp.getX(i) * taper);
-      bp.setZ(i, Math.pow(t, 1.85) * 9.5);
-    }
-    bladeGeo.computeVertexNormals();
-
-    const bladeMat = new THREE.MeshStandardMaterial({
-      color: this.biome.id === 'costa_rica_dawn' ? 0x6f6848 : 0x867b56,
-      roughness: 0.86,
-      metalness: 0.0,
-      side: THREE.DoubleSide,
-    });
-
-    bladeMat.onBeforeCompile = (shader) => {
-      shader.uniforms.uTime = { value: 0 };
-      shader.vertexShader = shader.vertexShader
-        .replace(
-          '#include <common>',
-          /* glsl */ `
-          #include <common>
-          uniform float uTime;
-          `
-        )
-        .replace(
-          '#include <begin_vertex>',
-          /* glsl */ `
-          #include <begin_vertex>
-          float hT = clamp(transformed.y / 28.0, 0.0, 1.0);
-          vec4 instOrigin = instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0);
-          float gust = sin(uTime * 1.65 + instOrigin.x * 0.018 + instOrigin.z * 0.015) * 3.4
-                     + sin(uTime * 3.2 + instOrigin.x * 0.045) * 1.1;
-          transformed.x += gust * hT * hT;
-          transformed.z += gust * 0.45 * hT * hT;
-          `
-        );
-      this.seaOatShader = shader;
-    };
-
-    const bladesPerClump = 30;
-    const total = this.layout.seaOats.length * bladesPerClump;
-    const inst = new THREE.InstancedMesh(bladeGeo, bladeMat, total);
-    inst.castShadow = true;
-    inst.receiveShadow = true;
-
-    const dummy = new THREE.Object3D();
-    const color = new THREE.Color();
-    let idx = 0;
-    for (let oi = 0; oi < this.layout.seaOats.length; oi++) {
-      const o = this.layout.seaOats[oi];
-      for (let k = 0; k < bladesPerClump; k++) {
-        const a = (k / bladesPerClump) * Math.PI * 2 + o.rot + (k % 5) * 0.31;
-        const r = Math.sqrt((k + 0.5) / bladesPerClump) * 11 * o.scale;
-        const bx = o.x + Math.cos(a) * r;
-        const bz = o.z + Math.sin(a) * r;
-        const by = getBeachHeight(bx, bz, this.layout) - 0.6;
-        dummy.position.set(bx, by, bz);
-        dummy.rotation.set(0.10 + (k % 4) * 0.06, a, ((k % 3) - 1) * 0.08);
-        const sc = o.scale * (0.68 + ((k * 17) % 10) * 0.065);
-        dummy.scale.set(sc, sc * (0.85 + (k % 5) * 0.08), sc);
-        dummy.updateMatrix();
-        inst.setMatrixAt(idx, dummy.matrix);
-
-        // Subtle straw-gold to dry-sage variation across individual dune blades
-        color.setHSL(0.12 + ((k % 5) * 0.012), 0.24, 0.34 + ((k % 7) * 0.025));
-        inst.setColorAt(idx, color);
-        idx++;
-      }
-    }
-    inst.instanceMatrix.needsUpdate = true;
-    if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
-    this.group.add(inst);
-  }
-
-  _buildBurrows() {
-    // Recessed dark subterranean sand-throat crater (sits INSIDE terrain crater — zero floating sticker!)
-    const throatMat = new THREE.MeshStandardMaterial({ color: 0x17120d, roughness: 1.0 });
-    const throatGeo = new THREE.CylinderGeometry(4.2, 2.2, 5.5, 14, 1, true);
-    for (const b of this.layout.burrows) {
-      const m = new THREE.Mesh(throatGeo, throatMat);
-      m.position.set(b.x, getBeachHeight(b.x, b.z, this.layout) - 1.8, b.z);
-      this.group.add(m);
-    }
-  }
-
-  _buildLanterns() {
-    const model = this.assets?.models?.lanternPost || null;
-    const tex = this.assets?.textures || {};
-    const woodMat = new THREE.MeshStandardMaterial({
-      color: 0xffffff,
-      map: tex.driftwoodAlbedo || null,
-      normalMap: tex.driftwoodNormal || null,
-      roughness: 0.90,
-      vertexColors: Boolean(model),
-    });
-
-    for (const L of this.layout.lanterns) {
-      const baseH = getBeachHeight(L.x, L.z, this.layout);
-      if (model) {
-        const post = model.clone(true);
-        post.traverse((c) => {
-          if (c.isMesh) {
-            if (c.name.includes('Timber')) c.material = woodMat;
-            c.castShadow = true;
-            c.receiveShadow = true;
-          }
-        });
-        post.position.set(L.x, baseH - 2, L.z);
-        this.group.add(post);
-      } else {
-        const pole = new THREE.Mesh(new THREE.CylinderGeometry(2.6, 3.6, 95, 8), woodMat);
-        pole.position.set(L.x, baseH + 46, L.z);
-        pole.castShadow = true;
-        this.group.add(pole);
-      }
-
-      const bulbMat = new THREE.MeshBasicMaterial({ color: 0x3a2e22 });
-      const bulb = new THREE.Mesh(new THREE.SphereGeometry(5.2, 12, 10), bulbMat);
-      bulb.position.set(L.x, baseH + 80, L.z + 14);
-      this.group.add(bulb);
-      this.lanternBulbs.push(bulbMat);
-
-      const light = new THREE.PointLight(this.biome.lanternColor, 0, 440, 1.45);
-      light.position.set(L.x, baseH + 78, L.z + 14);
-      this.group.add(light);
-      this.lanternLights.push(light);
-
-      // Soft Fresnel-faded volumetric coastal haze cone (no hard geometric cone edges!)
-      const coneMat = new THREE.ShaderMaterial({
-        transparent: true,
-        depthWrite: false,
-        blending: THREE.AdditiveBlending,
-        side: THREE.DoubleSide,
-        uniforms: {
-          uColor: { value: new THREE.Color(this.biome.lanternColor) },
-          uOpacity: { value: 0 },
-        },
-        vertexShader: /* glsl */ `
-          varying vec2 vUv;
-          varying vec3 vNormalV;
-          varying vec3 vViewPos;
-          void main() {
-            vUv = uv;
-            vec4 mv = modelViewMatrix * vec4(position, 1.0);
-            vViewPos = -mv.xyz;
-            vNormalV = normalize(normalMatrix * normal);
-            gl_Position = projectionMatrix * mv;
-          }
-        `,
-        fragmentShader: /* glsl */ `
-          uniform vec3 uColor;
-          uniform float uOpacity;
-          varying vec2 vUv;
-          varying vec3 vNormalV;
-          varying vec3 vViewPos;
-          void main() {
-            float edge = abs(dot(normalize(vNormalV), normalize(vViewPos)));
-            float softEdge = pow(edge, 1.8);
-            float vertFade = smoothstep(0.0, 0.35, vUv.y) * smoothstep(1.0, 0.55, vUv.y);
-            gl_FragColor = vec4(uColor, softEdge * vertFade * uOpacity);
-          }
-        `,
-      });
-      const cone = new THREE.Mesh(new THREE.ConeGeometry(92, 124, 24, 1, true), coneMat);
-      cone.position.set(L.x, baseH + 22, L.z + 14);
-      this.group.add(cone);
-      this.lanternCones.push(coneMat);
-    }
-  }
-
-  _buildRocks() {
-    const tex = this.assets?.textures || {};
-    const model = this.assets?.models?.rock || null;
-    const rockTint = this.biome.id === 'galapagos_dusk' ? 0x625e66 : this.biome.id === 'costa_rica_dawn' ? 0x726962 : 0x928a7f;
-    const rockMat = new THREE.MeshStandardMaterial({
-      color: rockTint,
-      map: tex.rockAlbedo || null,
-      normalMap: tex.rockNormal || null,
-      normalScale: new THREE.Vector2(1.4, 1.4),
-      roughnessMap: tex.rockRoughness || null,
-      roughness: 0.90,
-      metalness: 0.02,
-      envMapIntensity: 0.38,
-      vertexColors: Boolean(model),
-    });
-
-    for (const rk of this.layout.rocks) {
-      let m;
-      if (model) {
-        m = model.clone(true);
-        m.traverse((c) => {
-          if (c.isMesh) {
-            c.material = rockMat;
-            c.castShadow = true;
-            c.receiveShadow = true;
-          }
-        });
-      } else {
-        m = new THREE.Mesh(new THREE.DodecahedronGeometry(1, 2), rockMat);
-        m.castShadow = true;
-        m.receiveShadow = true;
-      }
-      m.position.set(rk.x, getBeachHeight(rk.x, rk.z, this.layout) + rk.height * 0.18, rk.z);
-      m.scale.set(rk.radius, rk.height, rk.radius * 0.88);
-      m.rotation.set(rk.id * 0.3, rk.rot, rk.id * 0.15);
-      this.group.add(m);
-    }
-  }
-
-  _buildSargassumGoal() {
-    // Natural drifting golden-olive pelagic Sargassum kelp line (NOT glowing green oval loaves!)
-    const model = this.assets?.models?.seaweedClump || null;
-    const raftMat = new THREE.MeshPhysicalMaterial({
-      color: 0x8e863e,
-      emissive: 0x1a382c,
-      emissiveIntensity: 0.42,
-      roughness: 0.32,
-      clearcoat: 0.6,
-      vertexColors: Boolean(model),
-    });
-
-    for (let x = -580; x <= 580; x += 38) {
-      const wx = x + Math.sin(x * 0.07) * 14;
-      const wz = WORLD.SARGASSUM_Z + Math.cos(x * 0.025) * 16;
-      let m;
-      if (model) {
-        m = model.clone(true);
-        m.traverse((c) => {
-          if (c.isMesh) c.material = raftMat;
-        });
-        const sc = 15 + (Math.abs(x) % 9);
-        m.scale.set(sc * 1.25, sc * 0.42, sc * 0.9);
-      } else {
-        const g = new THREE.SphereGeometry(1, 8, 5);
-        g.scale(14, 2.2, 8);
-        m = new THREE.Mesh(g, raftMat);
-      }
-      m.position.set(wx, -5.2, wz);
-      m.rotation.y = (x * 0.17) % (Math.PI * 2);
-      this.group.add(m);
-      this.sargassumItems.push({ mesh: m, baseX: wx, baseZ: wz });
-    }
   }
 
   stampTurtleTrack(x, z, yaw, sprint = false, flush = true) {
@@ -927,6 +589,48 @@ export class BeachWorld {
     ctx.fillRect(-0.4, -1.6, 0.8, 2.6);
     ctx.restore();
     if (flush) this.trackTex.needsUpdate = true;
+  }
+
+  stampPredatorTrack(x, z, yaw, role) {
+    const u = ((x - WORLD.MIN_X) / (WORLD.MAX_X - WORLD.MIN_X)) * 1024;
+    const v = ((z - WORLD.MIN_Z) / (WORLD.MAX_Z - WORLD.MIN_Z)) * 1024;
+    if (u < 4 || u > 1020 || v < 4 || v > 1020) return;
+    const ctx = this.trackCtx;
+    ctx.save();
+    ctx.translate(u, v);
+    ctx.rotate(-yaw);
+    if (role === 'crab') {
+      ctx.fillStyle = 'rgba(62,62,62,0.48)';
+      for (let k = -1; k <= 1; k++) {
+        ctx.fillRect(-5.2, k * 1.4, 1.3, 1.0);
+        ctx.fillRect(3.9, k * 1.4, 1.3, 1.0);
+      }
+    } else if (role === 'raccoon') {
+      ctx.fillStyle = 'rgba(54,54,54,0.52)';
+      ctx.beginPath();
+      ctx.arc(-2.6, 0, 1.5, 0, Math.PI * 2);
+      ctx.arc(2.6, 1.4, 1.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+    this.trackTex.needsUpdate = true;
+  }
+
+  stampBlastCrater(x, z, radius = 26) {
+    const u = ((x - WORLD.MIN_X) / (WORLD.MAX_X - WORLD.MIN_X)) * 1024;
+    const v = ((z - WORLD.MIN_Z) / (WORLD.MAX_Z - WORLD.MIN_Z)) * 1024;
+    if (u < 6 || u > 1018 || v < 6 || v > 1018) return;
+    const rPx = Math.max(8, (radius / (WORLD.MAX_X - WORLD.MIN_X)) * 1024);
+    const ctx = this.trackCtx;
+    const g = ctx.createRadialGradient(u, v, rPx * 0.1, u, v, rPx);
+    g.addColorStop(0.0, 'rgba(12,12,12,0.92)');
+    g.addColorStop(0.65, 'rgba(34,34,34,0.68)');
+    g.addColorStop(1.0, 'rgba(128,128,128,0.0)');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(u, v, rPx, 0, Math.PI * 2);
+    ctx.fill();
+    this.trackTex.needsUpdate = true;
   }
 
   /**
@@ -950,7 +654,7 @@ export class BeachWorld {
     this._swarmTrackCursor = (this._swarmTrackCursor + 90) % swarm.count;
   }
 
-  update(time, dt, sunlineZ = -540, activeLanterns = [false, false, false]) {
+  update(time, dt, sunlineZ = -540, activeLanterns = [false, false, false], envSync = null) {
     const wave = getWaveState(time, 0);
 
     if (this.sandShader) {
@@ -986,10 +690,46 @@ export class BeachWorld {
     if (this.seaOatShader) {
       this.seaOatShader.uniforms.uTime.value = time;
     }
+    if (this.kelpShader) {
+      this.kelpShader.uniforms.uTime.value = time;
+    }
 
-    for (const item of this.seaweedMeshes) {
-      const scattered = item.data.scatteredTimer > 0;
-      item.mesh.scale.setScalar(scattered ? 0.35 : 1.0);
+    for (let i = 0; i < this.seaweedMeshes.length; i++) {
+      const item = this.seaweedMeshes[i];
+      const scattered = envSync?.scatteredSeaweeds ? Boolean(envSync.scatteredSeaweeds[i]) : item.data.scatteredTimer > 0;
+      const targetSc = scattered ? 0.28 : 1.0;
+      const cur = item.mesh.scale.x + (targetSc - item.mesh.scale.x) * Math.min(1, dt * 8.0);
+      item.mesh.scale.setScalar(cur);
+    }
+
+    for (let i = 0; i < this.driftwoodMeshes.length; i++) {
+      const item = this.driftwoodMeshes[i];
+      const flipped = envSync?.flippedDriftwoods ? Boolean(envSync.flippedDriftwoods[i]) : Boolean(item.data.flipped);
+      const targetFlip = flipped ? Math.PI : 0;
+      item.curFlip += (targetFlip - item.curFlip) * Math.min(1, dt * 9.0);
+      item.mesh.rotation.x = item.curFlip;
+    }
+
+    const mineStates = envSync?.mines || null;
+    for (let i = 0; i < this.mineMeshes.length; i++) {
+      const item = this.mineMeshes[i];
+      const st = mineStates ? mineStates[i] : 0;
+      item.state = st;
+      // Hide exploded mines (or if chaosMode is off -> mineStates is null in match)
+      const show = mineStates === null ? false : st < 2;
+      item.grp.visible = show;
+      if (show) {
+        if (st === 1) {
+          // Rapid armed red-white warning strobe!
+          const pulse = Math.sin(time * 42) > 0;
+          item.ledMat.color.setHex(pulse ? 0xffef7a : 0xff2200);
+          item.grp.scale.setScalar(1.0 + (pulse ? 0.08 : 0.0));
+        } else {
+          const blink = Math.sin(time * 2.5 + i * 1.3) > 0.78;
+          item.ledMat.color.setHex(blink ? 0xff4c24 : 0x55180c);
+          item.grp.scale.setScalar(1.0);
+        }
+      }
     }
 
     // Bob each floating Sargassum kelp cluster individually on the ocean swell

@@ -51,7 +51,9 @@ export class SwarmEngine {
 
     // Uniform 2D spatial hash grid (intrusive linked lists, zero GC)
     this.gridHead = new Int32Array(GRID_W * GRID_H);
+    this.gridHead.fill(-1);
     this.gridNext = new Int32Array(maxCount);
+    this.gridNext.fill(-1);
 
     this._tmpPos = { x: 0, z: 0 };
     this._tmpNorm = { x: 0, y: 1, z: 0 };
@@ -72,7 +74,7 @@ export class SwarmEngine {
       const nIdx = i % layout.nests.length;
       const nest = layout.nests[nIdx];
       const angle = rng() * Math.PI * 2;
-      const dist = Math.sqrt(rng()) * (nest.radius * 0.92);
+      const dist = Math.sqrt(rng()) * (nest.radius * 0.62);
       const px = nest.x + Math.cos(angle) * dist;
       const pz = nest.z + Math.sin(angle) * dist;
 
@@ -172,6 +174,99 @@ export class SwarmEngine {
   }
 
   /**
+   * Count alive neighbor turtles within radius (O(1) using the 2D spatial hash grid).
+   */
+  countNearbyPeers(idx, radius = 26, cap = 3) {
+    const tx = this.x[idx];
+    const tz = this.z[idx];
+    const invCell = 1 / GRID_CELL;
+    const cellSpan = Math.ceil(radius * invCell);
+    const gx0 = clamp(((tx - WORLD.MIN_X) * invCell) | 0, 0, GRID_W - 1);
+    const gz0 = clamp(((tz - WORLD.MIN_Z) * invCell) | 0, 0, GRID_H - 1);
+    const r2 = radius * radius;
+    let peers = 0;
+
+    for (let dz = -cellSpan; dz <= cellSpan && peers < cap; dz++) {
+      const gz = gz0 + dz;
+      if (gz < 0 || gz >= GRID_H) continue;
+      const row = gz * GRID_W;
+      for (let dx = -cellSpan; dx <= cellSpan && peers < cap; dx++) {
+        const gx = gx0 + dx;
+        if (gx < 0 || gx >= GRID_W) continue;
+        let j = this.gridHead[row + gx];
+        while (j !== -1 && peers < cap) {
+          if (j !== idx) {
+            const ox = this.x[j] - tx;
+            const oz = this.z[j] - tz;
+            if (ox * ox + oz * oz <= r2) peers++;
+          }
+          j = this.gridNext[j];
+        }
+      }
+    }
+    return peers;
+  }
+
+  /**
+   * Solid shell-to-shell collision resolution for a human hatchling against nearby swarm turtles!
+   * Prevents ghost-phasing through siblings and gives a tactile crowded "Boil" push feel.
+   */
+  resolveHumanTurtleCollision(actor, myTurtleId) {
+    const tx = actor.x;
+    const tz = actor.z;
+    const invCell = 1 / GRID_CELL;
+    const gx0 = clamp(((tx - WORLD.MIN_X) * invCell) | 0, 0, GRID_W - 1);
+    const gz0 = clamp(((tz - WORLD.MIN_Z) * invCell) | 0, 0, GRID_H - 1);
+    const minSep = 3.15;
+    const minSep2 = minSep * minSep;
+    let pushX = 0;
+    let pushZ = 0;
+    let contacts = 0;
+
+    for (let dz = -1; dz <= 1; dz++) {
+      const gz = gz0 + dz;
+      if (gz < 0 || gz >= GRID_H) continue;
+      const row = gz * GRID_W;
+      for (let dx = -1; dx <= 1; dx++) {
+        const gx = gx0 + dx;
+        if (gx < 0 || gx >= GRID_W) continue;
+        let j = this.gridHead[row + gx];
+        while (j !== -1) {
+          if (j !== myTurtleId && this.isAlive(j)) {
+            const st = this.state[j];
+            if (st !== TURTLE_STATE.EGG && st !== TURTLE_STATE.CARRIED) {
+              const ox = tx - this.x[j];
+              const oz = tz - this.z[j];
+              const d2 = ox * ox + oz * oz;
+              if (d2 < minSep2 && d2 > 0.0004) {
+                const d = Math.sqrt(d2);
+                const overlap = (minSep - d) * 0.45;
+                const nx = ox / d;
+                const nz = oz / d;
+                pushX += nx * overlap;
+                pushZ += nz * overlap;
+                // Push AI sibling back slightly too so you physically shoulder through the crowd!
+                if (!this.isHuman[j]) {
+                  this.x[j] -= nx * overlap * 0.85;
+                  this.z[j] -= nz * overlap * 0.85;
+                }
+                contacts++;
+              }
+            }
+          }
+          j = this.gridNext[j];
+        }
+      }
+    }
+
+    if (contacts > 0) {
+      actor.x += clamp(pushX, -1.8, 1.8);
+      actor.z += clamp(pushZ, -1.8, 1.8);
+    }
+    return contacts;
+  }
+
+  /**
    * Apply a localized panic scatter ripple (from Gull Screech, wrong AI grab, or Sea Lion bark).
    */
   applyScatterImpulse(ox, oz, radius = 85, strength = 48) {
@@ -202,6 +297,7 @@ export class SwarmEngine {
     this._tickCount++;
     const resolveObstacles = options.resolveObstacles !== false;
     const activeLanterns = layout.lanterns ? layout.lanterns.filter((l) => l.active) : [];
+    const threats = options.threats || null; // [{ x, z, radius, kind: 'gull'|'ground'|'shark'|'mine' }]
     const invCell = 1 / GRID_CELL;
     let newlyEscaped = 0;
 
@@ -279,9 +375,11 @@ export class SwarmEngine {
         }
       }
 
-      // Unbiased sibling separation + soft flock alignment + overlap-only nest climb-over!
+      // Unbiased physical shell-to-shell separation + soft flock alignment + overlap clamber!
       let sepX = 0;
       let sepZ = 0;
+      let hardPushX = 0;
+      let hardPushZ = 0;
       let alignX = 0;
       let alignZ = 0;
       let overlapCount = 0;
@@ -289,26 +387,75 @@ export class SwarmEngine {
       const gz = clamp(((pz - WORLD.MIN_Z) * invCell) | 0, 1, GRID_H - 2);
       const startCell = (i + this._tickCount) % 9;
       let checked = 0;
-      for (let c = 0; c < 9 && checked < 6; c++) {
+      for (let c = 0; c < 9 && checked < 8; c++) {
         const ci = (startCell + c) % 9;
         let other = this.gridHead[(gz + CELL_DZ[ci]) * GRID_W + (gx + CELL_DX[ci])];
-        while (other !== -1 && checked < 6) {
+        while (other !== -1 && checked < 8) {
           if (other !== i) {
             const ox = px - this.x[other];
             const oz = pz - this.z[other];
             const d2 = ox * ox + oz * oz;
-            if (d2 < 24 && d2 > 0.01) {
+            if (d2 < 26 && d2 > 0.002) {
               const d = Math.sqrt(d2);
-              const push = (4.9 - d) * 0.28;
-              sepX += (ox / d) * push;
-              sepZ += (oz / d) * push;
+              const nx = ox / d;
+              const nz = oz / d;
+              const push = (5.1 - d) * 0.36;
+              sepX += nx * push;
+              sepZ += nz * push;
               alignX += this.vx[other] * 0.008;
               alignZ += this.vz[other] * 0.008;
-              if (d < 2.65) overlapCount++;
+              // Real solid shell-to-shell displacement so turtles NEVER walk straight through each other!
+              if (d < 3.1) {
+                const overlap = (3.1 - d) * 0.34;
+                hardPushX += nx * overlap;
+                hardPushZ += nz * overlap;
+                overlapCount++;
+              }
             }
             checked++;
           }
           other = this.gridNext[other];
+        }
+      }
+      if (overlapCount > 0) {
+        px += clamp(hardPushX, -1.2, 1.2);
+        pz += clamp(hardPushZ, -1.2, 1.2);
+      }
+
+      // Smart survival instincts: evade diving gulls (Shell Tuck!), lunging crabs/sharks, and flashing mines!
+      if (threats && threats.length > 0 && curState !== TURTLE_STATE.FLIPPED) {
+        for (let k = 0; k < threats.length; k++) {
+          const th = threats[k];
+          const dx = px - th.x;
+          const dz = pz - th.z;
+          const d2 = dx * dx + dz * dz;
+          if (d2 < th.r2 && d2 > 0.01) {
+            const d = Math.sqrt(d2);
+            const nx = dx / d;
+            const nz = dz / d;
+            if (th.kind === 'gull' && d < 32 && !inSurf && (i % 3 === 0)) {
+              // Instinctive Shell Tuck under swooping gull shadow!
+              curState = TURTLE_STATE.TUCK;
+              timer = 0.85;
+              break;
+            } else if (th.kind === 'shark' && inSurf && d < 56) {
+              // Instinctive underwater dive under prowling Blacktip Shark!
+              curState = TURTLE_STATE.DIVE;
+              timer = 1.6;
+              goalX += nx * 1.4;
+              goalZ += nz * 0.8;
+              break;
+            } else {
+              // Frantic swerve & sprint away from crabs, raccoons, or armed flashing mines!
+              const urgency = (1 - d / th.radius) * (th.kind === 'mine' ? 4.2 : 2.8);
+              goalX += nx * urgency;
+              goalZ += nz * urgency;
+              if (curState === TURTLE_STATE.PAUSE || curState === TURTLE_STATE.CRAWL) {
+                curState = TURTLE_STATE.SPRINT;
+                timer = 1.1;
+              }
+            }
+          }
         }
       }
 
@@ -316,14 +463,30 @@ export class SwarmEngine {
       const targetStack = pz < -270 ? Math.min(1.6, overlapCount * 0.42) : Math.min(0.45, overlapCount * 0.22);
       this.stackY[i] += (targetStack - this.stackY[i]) * Math.min(1, dt * 4.5);
 
-      // Burst-and-pause biological rhythm (organic hatchling rest & push cycles)
-      if (curState === TURTLE_STATE.PANIC) {
+      // Burst-and-pause biological rhythm (plus diving under breaking crests & releasing Tuck!)
+      if (curState === TURTLE_STATE.TUCK) {
+        if (timer <= 0) {
+          curState = TURTLE_STATE.CRAWL;
+          timer = 2.0 + ((i * 19) % 10) * 0.3;
+        }
+      } else if (curState === TURTLE_STATE.DIVE) {
+        if (!inSurf || timer <= 0) {
+          curState = inSurf ? TURTLE_STATE.SWIM : TURTLE_STATE.CRAWL;
+          timer = 2.2;
+        }
+      } else if (curState === TURTLE_STATE.PANIC) {
         if (timer <= 0) {
           curState = TURTLE_STATE.CRAWL;
           timer = 2.0 + ((i * 19) % 10) * 0.3;
         }
       } else if (inSurf) {
-        curState = TURTLE_STATE.SWIM;
+        // Instinctively duck under big breaking wave crests!
+        if (wave && wave.breakerHeight > 6.0 && Math.abs(pz - wave.breakCrestZ) < 16 && (i % 2 === 0)) {
+          curState = TURTLE_STATE.DIVE;
+          timer = 1.3;
+        } else {
+          curState = TURTLE_STATE.SWIM;
+        }
       } else if (timer <= 0) {
         if (curState === TURTLE_STATE.PAUSE) {
           curState = this.quirk[i] === 1 ? TURTLE_STATE.SPRINT : TURTLE_STATE.CRAWL;
@@ -334,8 +497,8 @@ export class SwarmEngine {
         }
       }
 
-      // Update steering ONLY when not paused (eliminates paused turtles spinning in place!)
-      if (curState !== TURTLE_STATE.PAUSE) {
+      // Update steering ONLY when not paused or tucked
+      if (curState !== TURTLE_STATE.PAUSE && curState !== TURTLE_STATE.TUCK) {
         const dirLen = Math.hypot(goalX + sepX + alignX, goalZ + sepZ + alignZ) || 1;
         let tx = (goalX + sepX + alignX) / dirLen;
         let tz = (goalZ + sepZ + alignZ) / dirLen;
@@ -359,6 +522,7 @@ export class SwarmEngine {
       else if (curState === TURTLE_STATE.SPRINT) baseSpeed = this.speed[i] * BALANCE.TURTLE_SPRINT_MULT;
       else if (curState === TURTLE_STATE.PANIC) baseSpeed = this.speed[i] * 1.62;
       else if (curState === TURTLE_STATE.SWIM) baseSpeed = this.speed[i] * BALANCE.TURTLE_SURF_MULT;
+      else if (curState === TURTLE_STATE.DIVE) baseSpeed = this.speed[i] * BALANCE.TURTLE_SURF_MULT * BALANCE.TURTLE_DIVE_MULT;
 
       if (inSwash && !inSurf && curState !== TURTLE_STATE.PAUSE) {
         baseSpeed *= BALANCE.TURTLE_WET_MULT;
@@ -433,11 +597,13 @@ export class SwarmEngine {
       const curSpd = Math.hypot(this.vx[i], this.vz[i]);
       this.phase[i] += dt * (curSpd > 1.0 ? 0.56 * curSpd : 1.0);
 
-      // Post-physics deterministic floor clamp + true ocean surface buoyancy!
+      // Post-physics deterministic floor clamp + true ocean surface buoyancy & underwater diving!
       const floorY = getBeachHeight(px, pz, layout) + 0.32 + this.stackY[i];
       if (inSurf) {
-        const waterY = getWaterHeight(px, pz, matchTime, layout) - 0.55;
-        const targetY = Math.max(floorY, waterY);
+        const waterY = getWaterHeight(px, pz, matchTime, layout);
+        const targetY = curState === TURTLE_STATE.DIVE
+          ? Math.max(floorY + 1.4, waterY - 8.5)
+          : Math.max(floorY, waterY - 0.55);
         this.y[i] += (targetY - this.y[i]) * Math.min(1, dt * 8.0);
       } else {
         this.y[i] = floorY;

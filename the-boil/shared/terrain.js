@@ -104,12 +104,30 @@ export function generateBeachLayout(seed = 1337, biomeId = 'florida_moonlight') 
     });
   }
 
-  // 3 Beachfront Lantern Posts (upper-mid dune flanks for Phototaxis Disorientation traps)
+  // 3 Beachfront Lantern Posts (1 upper flank + 2 mid-beach phototaxis traps for active Act II sabotage!)
   const lanterns = [
-    { id: 0, x: -340, z: -340, active: false, radius: 380 },
-    { id: 1, x: 0, z: -365, active: false, radius: 400 },
-    { id: 2, x: 340, z: -340, active: false, radius: 380 },
+    { id: 0, x: -300, z: -260, active: false, radius: 380 },
+    { id: 1, x: 0, z: -210, active: false, radius: 400 },
+    { id: 2, x: 300, z: -260, active: false, radius: 380 },
   ];
+
+  // 14 Half-Buried Coastal Beach Mines across the mid-beach gauntlet (Normandy Chaos!)
+  const mines = [];
+  for (let i = 0; i < 14; i++) {
+    const x = -460 + rng() * 920;
+    const z = -265 + rng() * 395;
+    if (nests.some((n) => Math.hypot(n.x - x, n.z - z) < 72)) continue;
+    if (mines.some((m) => Math.hypot(m.x - x, m.z - z) < 58)) continue;
+    mines.push({
+      id: mines.length,
+      x,
+      z,
+      radius: 4.8,
+      state: 'intact', // intact | armed | exploded
+      fuse: 0,
+      respawnTimer: 0,
+    });
+  }
 
   // Decorative coastal rocks / lava outcrops (extra rocky in Galápagos biome)
   const rockCount = biome.id === 'galapagos_dusk' ? 18 : 8;
@@ -160,6 +178,7 @@ export function generateBeachLayout(seed = 1337, biomeId = 'florida_moonlight') 
     seaweeds,
     burrows,
     lanterns,
+    mines,
     rocks,
     seaLionSpot,
     seaOats,
@@ -273,21 +292,26 @@ export function getBeachHeight(x, z, layout) {
   let h = getBeachHeightBase(x, z);
   if (!layout) return h;
 
-  // Soft nest crater depressions with slight sand rim (all nests lie at z < -280)
+  // Deep subterranean Nest Boil craters with raised excavated sand rims (smooth C1 climbable ~29° walls!)
   if (z < -280) {
     for (let i = 0; i < layout.nests.length; i++) {
       const n = layout.nests[i];
       const dx = x - n.x;
       const dz = z - n.z;
       const d2 = dx * dx + dz * dz;
-      const r = n.radius * 1.35;
+      const r = n.radius * 1.48;
       if (d2 < r * r) {
         const dist = Math.sqrt(d2) / n.radius;
         if (dist < 1.0) {
-          h -= (1 - dist * dist) * 5.2;
+          // Smooth C1 flask-bowl pit (13.0 units deep + 4.4 raised rim = 17.4 units of towering sand wall!)
+          const bowl = 1 - dist * dist * (3 - 2 * dist);
+          h -= bowl * 13.0;
         } else {
-          const rim = Math.sin(((dist - 1.0) / 0.35) * Math.PI);
-          h += rim * 2.1;
+          const rimT = (dist - 1.0) / 0.48;
+          if (rimT < 1.0) {
+            const rim = Math.sin(rimT * Math.PI);
+            h += rim * 4.4;
+          }
         }
       }
     }
@@ -460,6 +484,21 @@ export function resolveObstacleCollision(pos, radius, layout) {
       const push = minD - dist;
       pos.x += (px / dist) * push;
       pos.z += (pz / dist) * push;
+    }
+  }
+  // Lantern posts (solid timber collision)
+  if (layout.lanterns) {
+    for (let i = 0; i < layout.lanterns.length; i++) {
+      const L = layout.lanterns[i];
+      const px = pos.x - L.x;
+      const pz = pos.z - L.z;
+      const dist = Math.hypot(px, pz);
+      const minD = 3.8 + radius;
+      if (dist > 0.001 && dist < minD) {
+        const push = minD - dist;
+        pos.x += (px / dist) * push;
+        pos.z += (pz / dist) * push;
+      }
     }
   }
 }

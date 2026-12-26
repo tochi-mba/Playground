@@ -33,9 +33,10 @@ describe('shared/swarmMath.js — 1,500-turtle spatial hash, biomechanics & phot
     const sOn = new SwarmEngine(20);
     sOff.init(20, 42, layOff);
     sOn.init(20, 42, layOn);
-    // Place turtle #1 (i % 4 !== 0 so phototaxis applies) seaward of lantern
-    sOff.x[1] = 0; sOff.z[1] = -260; sOff.state[1] = TURTLE_STATE.CRAWL; sOff.timer[1] = 10;
-    sOn.x[1] = 0; sOn.z[1] = -260; sOn.state[1] = TURTLE_STATE.CRAWL; sOn.timer[1] = 10;
+    // Place turtle #1 (i % 4 !== 0 so phototaxis applies) seaward of the central lantern
+    const lanternZ = layOn.lanterns[1].z;
+    sOff.x[1] = layOn.lanterns[1].x; sOff.z[1] = lanternZ + 95; sOff.state[1] = TURTLE_STATE.CRAWL; sOff.timer[1] = 10;
+    sOn.x[1] = layOn.lanterns[1].x; sOn.z[1] = lanternZ + 95; sOn.state[1] = TURTLE_STATE.CRAWL; sOn.timer[1] = 10;
 
     for (let k = 0; k < 90; k++) {
       sOff.step(1 / 30, k / 30, layOff);
@@ -60,8 +61,8 @@ describe('shared/swarmMath.js — 1,500-turtle spatial hash, biomechanics & phot
     const swarm = new SwarmEngine(10);
     swarm.init(10, 123, layout);
     swarm.x[0] = 0;
-    swarm.z[0] = 360;
-    swarm.y[0] = getWaterHeight(0, 360, 2.0, layout) - 0.5;
+    swarm.z[0] = 415;
+    swarm.y[0] = getWaterHeight(0, 415, 2.0, layout) - 0.5;
     swarm.state[0] = TURTLE_STATE.SWIM;
 
     for (let k = 0; k < 30; k++) {

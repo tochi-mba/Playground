@@ -90,15 +90,65 @@ describe('server/GameSim.js — biomechanics, combat, AI, anti-ESP & lifecycle',
     const swimSpeed = Math.hypot(t.vx, t.vz);
     assert.ok(swimSpeed < 45, `Swim speed should not double-multiply SURF_MULT (got ${swimSpeed.toFixed(1)})`);
 
-    // Now DIVE: y MUST submerge well below the live water surface (never jump upward above surface!)
+    // Now DIVE: y MUST submerge deeply below live water surface with negative plunge velocity vy!
     sim.receiveInput('t1', { moveX: 0, moveZ: 1, yaw: 0, dive: true });
     for (let k = 0; k < 24; k++) sim.stepTick(1 / 30);
     assert.equal(t.state, TURTLE_STATE.DIVE);
     const waterAfterDive = getWaterHeight(t.x, t.z, sim.matchTime, sim.layout);
-    assert.ok(t.y < waterAfterDive - 3.5, `Diving must submerge below live wave surface (y=${t.y.toFixed(1)}, water=${waterAfterDive.toFixed(1)})`);
+    assert.ok(t.y < waterAfterDive - 6.0, `Diving must submerge deeply below live wave surface (y=${t.y.toFixed(1)}, water=${waterAfterDive.toFixed(1)})`);
     assert.ok(t.diveOxygen < BALANCE.MAX_DIVE_SEC);
     const diveSpeed = Math.hypot(t.vx, t.vz);
     assert.ok(diveSpeed < 55, `Dive speed should be realistic (got ${diveSpeed.toFixed(1)})`);
+    sim.stop();
+  });
+
+  it('enforces genuine predator lethality (AI Shark jaws, AI Gull sky carry & Crab short-immunity danger)', () => {
+    const { io } = createCapturingIo();
+    const room = makeRoom([{ id: 't1', name: 'Shelly', assignedRole: ROLES.TURTLE }]);
+    const sim = new GameSim({ io, room, seed: 909, onMatchEnd: () => {} });
+    const t = sim.players.get('t1');
+    t.eggProgress = 1;
+    t.grabImmunity = 0;
+
+    // 1) AI Gull catches exposed upright turtle -> Live Carry struggle (NOT harmless free flip!)
+    t.x = 320;
+    t.z = 10;
+    t.state = TURTLE_STATE.SPRINT;
+    sim.swarm.x[t.turtleId] = t.x;
+    sim.swarm.z[t.turtleId] = t.z;
+    sim.swarm.state[t.turtleId] = TURTLE_STATE.SPRINT;
+    const aiGull = sim.aiPredators.find((p) => p.role === ROLES.SEAGULL);
+    aiGull.x = t.x;
+    aiGull.z = t.z;
+    sim._aiPredatorBite(aiGull, 22);
+    assert.equal(t.state, TURTLE_STATE.CARRIED, 'AI Gull strike on exposed upright turtle must trigger Live Carry');
+    assert.equal(aiGull.carryingId, t.turtleId);
+
+    // Wriggle free from AI Gull carry via Space taps!
+    for (let tap = 0; tap < BALANCE.CARRY_STRUGGLE_TAPS; tap++) {
+      sim.handleAction('t1', { type: 'hatch_tap' });
+    }
+    assert.equal(t.state, TURTLE_STATE.CRAWL);
+    assert.equal(aiGull.carryingId, -1);
+
+    // 2) AI Shark ignores diving turtle cleanly, but kills exposed surface swimmer!
+    t.grabImmunity = 0;
+    t.x = 350;
+    t.z = 360;
+    t.state = TURTLE_STATE.DIVE;
+    sim.swarm.x[t.turtleId] = t.x;
+    sim.swarm.z[t.turtleId] = t.z;
+    sim.swarm.state[t.turtleId] = TURTLE_STATE.DIVE;
+    const aiShark = sim.aiPredators.find((p) => p.role === ROLES.SHARK);
+    aiShark.x = t.x;
+    aiShark.z = t.z;
+    sim._aiPredatorBite(aiShark, 22);
+    assert.equal(t.dead, false, 'Diving beneath a shark must dodge its jaws cleanly');
+
+    t.state = TURTLE_STATE.SWIM;
+    sim.swarm.state[t.turtleId] = TURTLE_STATE.SWIM;
+    sim._aiPredatorBite(aiShark, 22);
+    assert.equal(t.dead, true, 'AI Shark biting an exposed surface swimmer must be lethal');
     sim.stop();
   });
 
@@ -235,5 +285,135 @@ describe('server/GameSim.js — biomechanics, combat, AI, anti-ESP & lifecycle',
     soloSim._checkMatchEnd();
     assert.ok(soloEnded !== null, 'Solo predator match must end cleanly when 0 AI turtles remain');
     soloSim.stop();
+  });
+
+  it('arms and detonates Normandy beach mines with shockwave flings and chain reactions', () => {
+    const { io, emitted } = createCapturingIo();
+    const room = makeRoom(
+      [{ id: 't1', name: 'Shelly', assignedRole: ROLES.TURTLE }],
+      { chaosMode: true }
+    );
+    const sim = new GameSim({ io, room, seed: 4242, onMatchEnd: () => {} });
+    assert.ok(sim.layout.mines.length >= 10, 'Beach layout should seed coastal mines');
+
+    // Place two mines within 30u to verify chain reaction + turtle walking onto mine[0]
+    const m0 = sim.layout.mines[0];
+    const m1 = sim.layout.mines[1];
+    m0.x = 0;
+    m0.z = -120;
+    m0.state = 'intact';
+    m1.x = 24;
+    m1.z = -120;
+    m1.state = 'intact';
+
+    const t = sim.players.get('t1');
+    t.state = TURTLE_STATE.CRAWL;
+    t.eggProgress = 1;
+    t.grabImmunity = 0;
+    t.x = 0;
+    t.z = -120;
+    sim.matchTime = 6.0;
+
+    // Step until mine[0] arms and detonates -> mine[1] must chain-arm!
+    for (let k = 0; k < 22; k++) sim.stepTick(1 / 30);
+
+    const armedEv = emitted.find((e) => e.event === 'game_event' && e.payload.type === 'mine_armed');
+    const boomEv = emitted.find((e) => e.event === 'game_event' && e.payload.type === 'mine_exploded');
+    assert.ok(armedEv, 'Stepping on coastal mine must emit mine_armed');
+    assert.ok(boomEv, 'Armed mine must detonate after short fuse');
+    assert.equal(m0.state, 'exploded');
+    assert.ok(m1.state === 'armed' || m1.state === 'exploded', 'Adjacent mine within 42u must chain-react');
+    sim.stop();
+  });
+
+  it('enforces solid turtle-vs-turtle shell separation (no ghost phasing)', () => {
+    const { io } = createCapturingIo();
+    const room = makeRoom([{ id: 't1', name: 'Shelly', assignedRole: ROLES.TURTLE }]);
+    const sim = new GameSim({ io, room, seed: 616, onMatchEnd: () => {} });
+    const t = sim.players.get('t1');
+    t.state = TURTLE_STATE.CRAWL;
+    t.eggProgress = 1;
+
+    // Pick a living AI sibling and place human directly on top of it
+    const aiIdx = t.turtleId === 0 ? 1 : 0;
+    sim.swarm.state[aiIdx] = TURTLE_STATE.CRAWL;
+    sim.swarm.x[aiIdx] = 40;
+    sim.swarm.z[aiIdx] = -140;
+    t.x = 40.4;
+    t.z = -140.2;
+    sim.swarm.x[t.turtleId] = t.x;
+    sim.swarm.z[t.turtleId] = t.z;
+
+    // Rebuild spatial hash via one swarm step, then resolve human shell collision
+    sim.swarm.step(1 / 30, 1.0, sim.layout);
+    sim.swarm.x[aiIdx] = 40;
+    sim.swarm.z[aiIdx] = -140;
+    t.x = 40.4;
+    t.z = -140.2;
+    sim.swarm.resolveHumanTurtleCollision(t, t.turtleId);
+    const sep = Math.hypot(t.x - sim.swarm.x[aiIdx], t.z - sim.swarm.z[aiIdx]);
+    assert.ok(sep >= 2.2, `Overlapping turtles must physically separate (got sep=${sep.toFixed(2)})`);
+    sim.stop();
+  });
+
+  it('verifies Gull AGL floor + free too_high check, Crab burrow sense, Raccoon wading clamp, and Shark vanguard + submerge', () => {
+    const { io, emitted } = createCapturingIo();
+
+    // 1) Gull: too_high does NOT burn grabCooldown & gull stays above ocean surface
+    const gRoom = makeRoom([{ id: 'g1', name: 'Gull', assignedRole: ROLES.SEAGULL }]);
+    const gSim = new GameSim({ io, room: gRoom, seed: 111, onMatchEnd: () => {} });
+    const g = gSim.players.get('g1');
+    g.y = getBeachHeight(g.x, g.z, gSim.layout) + 95;
+    gSim._handlePredatorGrabAttempt(g, {});
+    assert.equal(g.grabCooldown, 0, 'too_high gull check must never burn grabCooldown');
+    g.z = 340;
+    g.y = -40;
+    gSim.stepTick(1 / 30);
+    assert.ok(g.y >= getWaterHeight(g.x, g.z, gSim.matchTime, gSim.layout) + 5.0, 'Gull must never sink below ocean surface');
+    gSim.stop();
+
+    // 2) Crab: burrow & ambush lunge burst
+    const cRoom = makeRoom([{ id: 'c1', name: 'Crab', assignedRole: ROLES.CRAB }]);
+    const cSim = new GameSim({ io, room: cRoom, seed: 222, onMatchEnd: () => {} });
+    const c = cSim.players.get('c1');
+    assert.ok(Math.abs(c.yaw - Math.PI) < 0.01, 'Crab should spawn facing inland');
+    cSim.handleAction('c1', { type: 'ability' });
+    assert.equal(c.burrowed, true);
+    cSim._handlePredatorGrabAttempt(c, {});
+    assert.equal(c.burrowed, false);
+    assert.ok(c.lungeTimer > 0 && Math.hypot(c.vx, c.vz) > 120, 'Burrow ambush must apply forward lunge velocity');
+    cSim.stop();
+
+    // 3) Raccoon: cannot wade deep into ocean beyond surf clamp & lantern toggle persists
+    const rRoom = makeRoom([{ id: 'r1', name: 'Bandit', assignedRole: ROLES.RACCOON }]);
+    const rSim = new GameSim({ io, room: rRoom, seed: 333, onMatchEnd: () => {} });
+    const r = rSim.players.get('r1');
+    r.z = 420;
+    rSim.stepTick(1 / 30);
+    assert.ok(r.z < 260, `Raccoon must be clamped at shallow surf wading line (got z=${r.z})`);
+    const L0 = rSim.layout.lanterns[0];
+    r.x = L0.x;
+    r.z = L0.z;
+    rSim.handleAction('r1', { type: 'interact' });
+    assert.equal(L0.active, true);
+    assert.ok(rSim.manualLanterns.has(L0.id));
+    rSim.stop();
+
+    // 4) Shark: Solo Shark seeds vanguard near surf & Hold Space submerges cleanly
+    const sRoom = makeRoom([{ id: 's1', name: 'Blacktip', assignedRole: ROLES.SHARK }]);
+    const sSim = new GameSim({ io, room: sRoom, seed: 444, onMatchEnd: () => {} });
+    let surfVanguard = 0;
+    for (let i = 0; i < sSim.swarm.count; i++) {
+      if (sSim.swarm.z[i] >= 120) surfVanguard++;
+    }
+    assert.ok(surfVanguard >= 100, `Solo Shark must seed active surf vanguard (got ${surfVanguard})`);
+    const s = sSim.players.get('s1');
+    s.z = 385;
+    sSim.receiveInput('s1', { moveZ: 1, dive: true, yaw: Math.PI / 2 });
+    for (let k = 0; k < 25; k++) sSim.stepTick(1 / 30);
+    assert.equal(s.submerged, true);
+    const wy = getWaterHeight(s.x, s.z, sSim.matchTime, sSim.layout);
+    assert.ok(s.y < wy - 7.5, `Submerged shark must dive deep beneath wave surface (y=${s.y}, water=${wy})`);
+    sSim.stop();
   });
 });

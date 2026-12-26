@@ -21,7 +21,45 @@ export class EggHatchSequence {
     this._anchorPos = new THREE.Vector3();
 
     this._buildMembraneFlaps();
+    this._buildSiblingClutch();
     this._buildTumblingSand();
+  }
+
+  _buildSiblingClutch() {
+    // Cozy ring of packed sibling sea-turtle eggs nestled right around the bottom of the dark sand chamber!
+    const geo = new THREE.SphereGeometry(2.1, 14, 10);
+    const pos = geo.attributes.position;
+    for (let i = 0; i < pos.count; i++) {
+      const vx = pos.getX(i), vy = pos.getY(i), vz = pos.getZ(i);
+      const d = 1.0 + 0.04 * Math.sin(vx * 1.4 + vy * 1.3);
+      pos.setXYZ(i, vx * d, vy * d * 0.92, vz * d);
+    }
+    geo.computeVertexNormals();
+    this.siblingMat = new THREE.MeshStandardMaterial({
+      color: 0xdccdb0,
+      emissive: 0x2e2112,
+      emissiveIntensity: 0.35,
+      roughness: 0.82,
+      transparent: true,
+      opacity: 0.95,
+    });
+    this.siblingGroup = new THREE.Group();
+    const offsets = [
+      [-6.8, -3.2, 5.4],
+      [6.6, -3.1, 5.8],
+      [-4.2, -3.8, 8.8],
+      [4.5, -3.6, 8.6],
+      [0.4, -4.1, 9.6],
+      [-8.5, -2.5, 1.8],
+      [8.2, -2.6, 2.2],
+    ];
+    for (let i = 0; i < offsets.length; i++) {
+      const m = new THREE.Mesh(geo, this.siblingMat);
+      m.position.set(offsets[i][0], offsets[i][1], offsets[i][2]);
+      m.rotation.set(i * 0.6, i * 1.1, i * 0.4);
+      this.siblingGroup.add(m);
+    }
+    this.group.add(this.siblingGroup);
   }
 
   setAssets(assets) {
@@ -220,6 +258,10 @@ export class EggHatchSequence {
     this.shellMat.uniforms.uProgress.value = Math.min(1, effProg);
     this.shellMat.uniforms.uOpacity.value = fade;
     this.eggLight.intensity = 45 * fade;
+    if (this.siblingMat) {
+      this.siblingMat.opacity = fade;
+      this.siblingGroup.visible = fade > 0.04;
+    }
 
     // Update cascading sand grains pouring through widening upper shell crack
     const rainBoost = 1.0 + effProg * 1.6 + tapImpulse * 3.0;

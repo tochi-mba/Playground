@@ -1,9 +1,9 @@
 import * as THREE from 'three';
-import { getBeachHeight, getBeachNormal } from '@shared/terrain.js';
+import { getBeachHeight, getBeachNormal, getWaterHeight } from '@shared/terrain.js';
 
 const UP = new THREE.Vector3(0, 1, 0);
 
-function patchSharkSwimMaterial(mat) {
+function patchSharkSwimMaterial(mat, isDepth = false) {
   const shaderRef = { ref: null };
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uSwimPhase = { value: 0 };
@@ -13,21 +13,39 @@ function patchSharkSwimMaterial(mat) {
         '#include <common>',
         /* glsl */ `
         #include <common>
-        attribute vec2 uv1; // x = spine position [0=snout .. 1=tailTip]
+        attribute vec2 uv1; // x = continuous spine position [0=snout .. 1=tailTip]
         uniform float uSwimPhase;
         uniform float uSwimAmp;
         `
-      )
-      .replace(
-        '#include <begin_vertex>',
+      );
+    if (!isDepth) {
+      shader.vertexShader = shader.vertexShader.replace(
+        '#include <beginnormal_vertex>',
         /* glsl */ `
-        #include <begin_vertex>
-        float s = clamp(uv1.x, 0.0, 1.0);
-        // Realistic carangiform S-curve shark swimming wave ramping quadratically toward tail!
-        float wave = sin(uSwimPhase - s * 4.2) * (s * s) * 3.8 * uSwimAmp;
-        transformed.x += wave;
+        #include <beginnormal_vertex>
+        float sN = clamp(uv1.x, 0.0, 1.0);
+        // Analytical derivative normal rotation so wet clearcoat reflections whip naturally with the shark tail!
+        float dWaveDs = (2.0 * sN * sin(uSwimPhase - sN * 4.2) - 4.2 * sN * sN * cos(uSwimPhase - sN * 4.2)) * 3.8 * uSwimAmp;
+        float slopeAng = clamp(dWaveDs * 0.032, -0.55, 0.55);
+        float cS = cos(slopeAng);
+        float sS = sin(slopeAng);
+        objectNormal = normalize(vec3(
+          objectNormal.x * cS + objectNormal.z * sS,
+          objectNormal.y,
+          -objectNormal.x * sS + objectNormal.z * cS
+        ));
         `
       );
+    }
+    shader.vertexShader = shader.vertexShader.replace(
+      '#include <begin_vertex>',
+      /* glsl */ `
+      #include <begin_vertex>
+      float s = clamp(uv1.x, 0.0, 1.0);
+      float wave = sin(uSwimPhase - s * 4.2) * (s * s) * 3.8 * uSwimAmp;
+      transformed.x += wave;
+      `
+    );
     shaderRef.ref = shader;
   };
   return shaderRef;
@@ -66,6 +84,40 @@ export class PredatorModels {
     this.seaLion = this._createSeaLionMesh();
     this.seaLion.visible = false;
     this.scene.add(this.seaLion);
+
+    // Subtle diegetic local-predator strike aim ring (Gull dive intercept, Crab/Raccoon pounce, Shark bite)
+    this.aimRingMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending,
+      uniforms: {
+        uColor: { value: new THREE.Color(0xc2d8fa) },
+        uAlpha: { value: 0.45 },
+      },
+      vertexShader: /* glsl */ `
+        varying vec2 vUv;
+        void main() {
+          vUv = uv * 2.0 - 1.0;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform vec3 uColor;
+        uniform float uAlpha;
+        varying vec2 vUv;
+        void main() {
+          float r = length(vUv);
+          if (r > 1.0) discard;
+          float ring = exp(-pow((r - 0.88) / 0.07, 2.0));
+          float dotC = exp(-pow(r / 0.14, 2.0)) * 0.45;
+          gl_FragColor = vec4(uColor, (ring + dotC) * uAlpha);
+        }
+      `,
+    });
+    this.aimRing = new THREE.Mesh(new THREE.PlaneGeometry(2, 2).rotateX(-Math.PI / 2), this.aimRingMat);
+    this.aimRing.visible = false;
+    this.scene.add(this.aimRing);
   }
 
   setAssets(assets) {
@@ -142,9 +194,9 @@ export class PredatorModels {
             else if (c.name === 'WingR_Inner') parts.wingRIn = c;
             else if (c.name === 'WingR_Outer') parts.wingROut = c;
             else if (c.name === 'Tail') parts.tail = c;
+            else if (c.name === 'Legs') parts.legs = c;
           }
         });
-        // Reparent outer wing segments to inner wing tips so folding & wrist-lag articulate cleanly!
         if (parts.wingLIn && parts.wingLOut) {
           const relPos = parts.wingLOut.position.clone().sub(parts.wingLIn.position);
           parts.wingLOut.position.copy(relPos);
@@ -160,7 +212,7 @@ export class PredatorModels {
         grp.add(buildFallbackPredator('seagull'));
       }
 
-      // Soft feathered gull silhouette ground shadow decal (darkens & tightens on swoop dives!)
+      // Soft feathered gull silhouette ground/water shadow decal (HEAD-FIRST + accurate penumbra!)
       const decalMat = new THREE.MeshBasicMaterial({
         color: 0x050912,
         map: tex.shadowGull || null,
@@ -168,7 +220,7 @@ export class PredatorModels {
         opacity: 0.42,
         depthWrite: false,
       });
-      shadowDecal = new THREE.Mesh(new THREE.PlaneGeometry(42, 42).rotateX(-Math.PI / 2), decalMat);
+      shadowDecal = new THREE.Mesh(new THREE.PlaneGeometry(44, 44).rotateX(-Math.PI / 2), decalMat);
       this.scene.add(shadowDecal);
     } else if (role === 'crab') {
       const model = this.softCrab ? this.assets?.models?.crabSoft : this.assets?.models?.crab;
@@ -186,16 +238,42 @@ export class PredatorModels {
             else if (c.name.startsWith('LegR')) parts.legsR.push(c);
           }
         });
+        // Guarantee front-to-back leg order [0, 1, 2, 3] for alternating tripod scuttle!
+        parts.legsL.sort((a, b) => a.name.localeCompare(b.name));
+        parts.legsR.sort((a, b) => a.name.localeCompare(b.name));
         grp.add(clone);
       } else {
         grp.add(buildFallbackPredator('crab'));
       }
+
+      // Raised sandy camouflage mound around burrowed crab so periscope eyes peek cleanly from real sand!
+      const moundGeo = new THREE.SphereGeometry(9.0, 14, 8, 0, Math.PI * 2, 0, Math.PI * 0.5);
+      moundGeo.scale(1.15, 0.34, 1.05);
+      const moundMat = new THREE.MeshStandardMaterial({ color: 0xb7a485, roughness: 0.94, metalness: 0.0 });
+      const mound = new THREE.Mesh(moundGeo, moundMat);
+      mound.position.set(0, 5.2, 0);
+      mound.visible = false;
+      mound.receiveShadow = true;
+      grp.add(mound);
+      parts.burrowMound = mound;
     } else if (role === 'raccoon') {
       const model = this.assets?.models?.raccoon;
       if (model) {
         const clone = model.clone(true);
+        const furMat = new THREE.MeshPhysicalMaterial({
+          color: 0xffffff,
+          vertexColors: true,
+          normalMap: tex.driftwoodNormal || null,
+          normalScale: new THREE.Vector2(0.45, 0.45),
+          roughness: 0.90,
+          metalness: 0.0,
+          sheen: 0.62,
+          sheenRoughness: 0.72,
+          sheenColor: new THREE.Color(0x9fb2c8),
+        });
         clone.traverse((c) => {
           if (c.isMesh) {
+            c.material = furMat;
             c.castShadow = true;
             c.receiveShadow = true;
             if (c.name === 'Head') parts.head = c;
@@ -222,10 +300,13 @@ export class PredatorModels {
           clearcoat: 0.72,
           clearcoatRoughness: 0.14,
         });
-        sharkShaderRef = patchSharkSwimMaterial(sharkMat);
+        const sharkDepthMat = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking });
+        sharkShaderRef = patchSharkSwimMaterial(sharkMat, false);
+        parts.sharkDepthRef = patchSharkSwimMaterial(sharkDepthMat, true);
         clone.traverse((c) => {
           if (c.isMesh) {
             c.material = sharkMat;
+            c.customDepthMaterial = sharkDepthMat;
             c.castShadow = true;
             c.receiveShadow = true;
           }
@@ -235,6 +316,18 @@ export class PredatorModels {
         grp.add(buildFallbackPredator('shark'));
       }
     }
+
+    // Dedicated wriggling carried-hatchling socket visible in beak/claws/jaws when carrying a turtle!
+    const carryMesh = this.assets?.models?.hatchlingSwarm
+      ? this.assets.models.hatchlingSwarm.clone(true)
+      : new THREE.Mesh(new THREE.SphereGeometry(1.4, 8, 6), new THREE.MeshStandardMaterial({ color: 0x3b4234 }));
+    carryMesh.visible = false;
+    if (role === 'seagull') carryMesh.position.set(0, -3.2, 2.2);
+    else if (role === 'crab') carryMesh.position.set(-4.5, 3.6, 7.6);
+    else if (role === 'raccoon') carryMesh.position.set(0, 6.2, 14.5);
+    else carryMesh.position.set(0, -0.8, 17.5);
+    grp.add(carryMesh);
+    parts.carryMesh = carryMesh;
 
     this.scene.add(grp);
     return {
@@ -246,9 +339,13 @@ export class PredatorModels {
       sharkShaderRef,
       smoothPos: new THREE.Vector3(),
       prevPos: new THREE.Vector3(),
+      smoothSlope: new THREE.Quaternion(),
       smoothYaw: 0,
       smoothRoll: 0,
       smoothPitch: 0,
+      smoothFold: 0,
+      smoothCant: 0,
+      seed: Math.random() * 100,
       gaitPhase: Math.random() * Math.PI * 2,
       initialized: false,
     };
@@ -262,6 +359,7 @@ export class PredatorModels {
         this.scene.remove(entry.mesh);
         const rebuilt = this._createPredatorEntry('crab');
         rebuilt.smoothPos.copy(entry.smoothPos);
+        rebuilt.prevPos.copy(entry.prevPos);
         rebuilt.smoothYaw = entry.smoothYaw;
         rebuilt.initialized = entry.initialized;
         this.entities.set(id, rebuilt);
@@ -269,7 +367,62 @@ export class PredatorModels {
     }
   }
 
-  sync(list, time, layout, hideLocalId = null) {
+  updateAimRing(actor, yaw, time, layout) {
+    if (!actor || actor.role === 'turtle' || actor.dead || actor.isSpectating) {
+      this.aimRing.visible = false;
+      return;
+    }
+    this.aimRing.visible = true;
+    let tx = actor.x + Math.sin(yaw) * 28;
+    let tz = actor.z + Math.cos(yaw) * 28;
+    let ty = getBeachHeight(tx, tz, layout) + 0.85;
+    let radius = 16;
+    let color = 0xc2d8fa;
+    let alpha = 0.34;
+
+    if (actor.role === 'seagull') {
+      const groundH = getBeachHeight(actor.x, actor.z, layout);
+      const waterH = getWaterHeight(actor.x, actor.z, time, layout);
+      const surfH = Math.max(groundH, waterH);
+      const agl = Math.max(0, actor.y - surfH);
+      const lead = Math.max(22, Math.min(130, agl * 0.95));
+      tx = actor.x + Math.sin(yaw) * lead;
+      tz = actor.z + Math.cos(yaw) * lead;
+      ty = Math.max(getBeachHeight(tx, tz, layout), getWaterHeight(tx, tz, time, layout)) + 0.85;
+      const inStrike = agl <= 46;
+      radius = inStrike ? 22 : 28;
+      color = inStrike ? 0xffae4c : 0x9ec0e8;
+      alpha = inStrike ? 0.65 + Math.sin(time * 14) * 0.15 : 0.26;
+    } else if (actor.role === 'shark') {
+      tx = actor.x + Math.sin(yaw) * 32;
+      tz = actor.z + Math.cos(yaw) * 32;
+      ty = Math.max(getBeachHeight(tx, tz, layout) + 0.9, getWaterHeight(tx, tz, time, layout) + 0.55);
+      radius = 20;
+      color = actor.lunge ? 0xff6e4a : 0x6ce5c4;
+      alpha = actor.lunge ? 0.62 : 0.32;
+    } else if (actor.role === 'crab') {
+      tx = actor.x + Math.sin(yaw) * (actor.burrowed ? 30 : 24);
+      tz = actor.z + Math.cos(yaw) * (actor.burrowed ? 30 : 24);
+      ty = getBeachHeight(tx, tz, layout) + 0.85;
+      radius = actor.burrowed ? 22 : 16;
+      color = actor.burrowed ? 0xffae4c : 0xdccbb0;
+      alpha = actor.burrowed ? 0.55 : 0.28;
+    } else if (actor.role === 'raccoon') {
+      tx = actor.x + Math.sin(yaw) * 26;
+      tz = actor.z + Math.cos(yaw) * 26;
+      ty = getBeachHeight(tx, tz, layout) + 0.85;
+      radius = 18;
+      color = 0xe8c488;
+      alpha = 0.30;
+    }
+
+    this.aimRing.position.set(tx, ty, tz);
+    this.aimRing.scale.setScalar(radius);
+    this.aimRingMat.uniforms.uColor.value.setHex(color);
+    this.aimRingMat.uniforms.uAlpha.value = alpha;
+  }
+
+  sync(list, time, layout, localId = null) {
     const dt = this._lastTime > 0 ? Math.min(0.08, Math.max(0.001, time - this._lastTime)) : 1 / 60;
     this._lastTime = time;
     const aliveIds = new Set();
@@ -287,17 +440,22 @@ export class PredatorModels {
       }
 
       const { mesh, shadowDecal, parts } = entry;
-      mesh.visible = item.id !== hideLocalId || item.role !== 'crab' || !item.burrowed;
+      mesh.visible = true; // Keep burrowed local crab visible too (mound + peeking periscope eyes!)
 
-      // Exponential snapshot smoothing (eliminates 30 Hz predator stutter!)
+      const isLocal = item.id === localId;
       if (!entry.initialized) {
         entry.smoothPos.set(item.x, item.y, item.z);
         entry.prevPos.set(item.x, item.y, item.z);
         entry.smoothYaw = item.yaw || 0;
+        entry.smoothSlope.identity();
         entry.initialized = true;
+      } else if (isLocal) {
+        // Local player already extrapolated cleanly in _renderActor -> ZERO camera/mesh rubber-band lag!
+        entry.prevPos.copy(entry.smoothPos);
+        entry.smoothPos.set(item.x, item.y, item.z);
       } else {
         entry.prevPos.copy(entry.smoothPos);
-        const aPos = 1 - Math.exp(-14 * dt);
+        const aPos = 1 - Math.exp(-15 * dt);
         entry.smoothPos.x += (item.x - entry.smoothPos.x) * aPos;
         entry.smoothPos.y += (item.y - entry.smoothPos.y) * aPos;
         entry.smoothPos.z += (item.z - entry.smoothPos.z) * aPos;
@@ -306,124 +464,191 @@ export class PredatorModels {
       let dyaw = (item.yaw || 0) - entry.smoothYaw;
       while (dyaw > Math.PI) dyaw -= Math.PI * 2;
       while (dyaw < -Math.PI) dyaw += Math.PI * 2;
-      const yawStep = dyaw * (1 - Math.exp(-12 * dt));
+      const yawStep = isLocal ? dyaw : dyaw * (1 - Math.exp(-13 * dt));
       entry.smoothYaw += yawStep;
       const turnRate = yawStep / dt;
 
       const vx = Number.isFinite(item.vx) ? item.vx : (entry.smoothPos.x - entry.prevPos.x) / dt;
       const vz = Number.isFinite(item.vz) ? item.vz : (entry.smoothPos.z - entry.prevPos.z) / dt;
-      const vy = (entry.smoothPos.y - entry.prevPos.y) / dt;
+      const vy = Number.isFinite(item.vy) ? item.vy : (entry.smoothPos.y - entry.prevPos.y) / dt;
       const speed = Math.hypot(vx, vz);
 
       mesh.position.copy(entry.smoothPos);
 
+      // Show frantic wriggling hatchling in beak/claws/jaws whenever carrying!
+      if (parts.carryMesh) {
+        parts.carryMesh.visible = Boolean(item.carrying);
+        if (item.carrying) {
+          parts.carryMesh.rotation.set(Math.sin(time * 22) * 0.3, Math.cos(time * 18) * 0.4, Math.sin(time * 25) * 0.5);
+        }
+      }
+
       if (item.role === 'seagull') {
         const isDiving = Boolean(item.diving || item.state === 'dive' || item.state === 'telegraph' || vy < -22);
-        const targetRoll = Math.max(-0.68, Math.min(0.68, -turnRate * 0.24));
-        const targetPitch = Math.max(-0.55, Math.min(0.72, -vy * 0.012 + (isDiving ? 0.35 : 0)));
+        const isClimbing = vy > 12;
+        const targetRoll = Math.max(-0.75, Math.min(0.75, -turnRate * 0.25));
+        const targetPitch = Math.max(-0.62, Math.min(0.98, -vy * 0.015 + (isDiving ? 0.36 : 0)));
         entry.smoothRoll += (targetRoll - entry.smoothRoll) * (1 - Math.exp(-7 * dt));
-        entry.smoothPitch += (targetPitch - entry.smoothPitch) * (1 - Math.exp(-7 * dt));
+        entry.smoothPitch += (targetPitch - entry.smoothPitch) * (1 - Math.exp(-8 * dt));
+        entry.smoothFold += ((isDiving ? 1.0 : 0.0) - entry.smoothFold) * (1 - Math.exp(-(isDiving ? 11 : 7) * dt));
 
         mesh.rotation.order = 'YXZ';
         mesh.rotation.set(entry.smoothPitch, entry.smoothYaw, entry.smoothRoll);
 
-        // Articulated 2-stage wings: steady glide/climb strokes -> tucked delta dart during dive!
-        entry.gaitPhase += dt * (isDiving ? 2.2 : 6.2);
-        const fold = isDiving ? 1.0 : 0.0;
-        const flapIn = Math.sin(entry.gaitPhase) * 0.42 * (1 - fold * 0.85);
-        const flapOut = Math.sin(entry.gaitPhase - 0.85) * 0.34 * (1 - fold * 0.85);
+        // State-driven avian wing kinematics: power-flap on climb, graceful soar/beat cycle on cruise, tight delta + air-buffet on stoop!
+        const fold = entry.smoothFold;
+        const flapRate = isDiving ? 18.0 : isClimbing ? 9.5 : 5.4;
+        entry.gaitPhase += dt * flapRate;
+        const soarPulse = isClimbing ? 1.0 : 0.42 + 0.58 * Math.max(0, Math.sin(time * 0.85 + entry.seed));
+        const amp = (1 - fold * 0.92) * soarPulse;
+        const buffet = fold * Math.sin(entry.gaitPhase) * 0.03;
+        const flapIn = Math.sin(entry.gaitPhase) * 0.48 * amp + buffet;
+        const flapOut = Math.sin(entry.gaitPhase - 0.85) * 0.38 * amp;
+
         if (parts.wingLIn && parts.wingRIn) {
-          parts.wingLIn.rotation.set(0, -fold * 0.55, flapIn - fold * 0.25);
-          parts.wingRIn.rotation.set(0, fold * 0.55, -flapIn + fold * 0.25);
+          parts.wingLIn.rotation.set(0, -fold * 0.58, flapIn - fold * 0.26 + 0.14 * (1 - fold));
+          parts.wingRIn.rotation.set(0, fold * 0.58, -flapIn + fold * 0.26 - 0.14 * (1 - fold));
         }
         if (parts.wingLOut && parts.wingROut) {
-          parts.wingLOut.rotation.set(0, -fold * 0.65, flapOut - 0.12);
-          parts.wingROut.rotation.set(0, fold * 0.65, -flapOut + 0.12);
+          // Natural arched gull M-profile (outer tips angle gently downward instead of rigid V!)
+          parts.wingLOut.rotation.set(0, -fold * 0.68, flapOut - 0.20 * (1 - fold));
+          parts.wingROut.rotation.set(0, fold * 0.68, -flapOut + 0.20 * (1 - fold));
+        }
+        if (parts.tail) {
+          // Airbrake pitch down when slowing/flaring, sleek flat on stoop!
+          const brake = speed < 62 ? 0.38 : 0.0;
+          parts.tail.rotation.set(brake - fold * 0.12, -entry.smoothRoll * 0.22, 0);
+        }
+        if (parts.legs) {
+          const gy = Math.max(getBeachHeight(entry.smoothPos.x, entry.smoothPos.z, layout), getWaterHeight(entry.smoothPos.x, entry.smoothPos.z, time, layout));
+          const reach = entry.smoothPos.y - gy < 36 ? 0.95 : 0.0;
+          parts.legs.rotation.x += (reach - parts.legs.rotation.x) * Math.min(1, dt * 10);
         }
 
         if (shadowDecal) {
-          const gy = getBeachHeight(entry.smoothPos.x, entry.smoothPos.z, layout);
-          const alt = Math.max(0, entry.smoothPos.y - gy);
-          shadowDecal.position.set(entry.smoothPos.x, gy + 0.55, entry.smoothPos.z);
-          if (layout) {
+          const groundH = getBeachHeight(entry.smoothPos.x, entry.smoothPos.z, layout);
+          const waterH = getWaterHeight(entry.smoothPos.x, entry.smoothPos.z, time, layout);
+          const surfH = Math.max(groundH, waterH);
+          const alt = Math.max(0, entry.smoothPos.y - surfH);
+          shadowDecal.position.set(entry.smoothPos.x, surfH + 0.55, entry.smoothPos.z);
+          if (layout && groundH >= waterH) {
             const n = getBeachNormal(entry.smoothPos.x, entry.smoothPos.z, layout, this._tmpNorm);
             this._tmpVec.set(n.x, n.y, n.z);
             this._qSlope.setFromUnitVectors(UP, this._tmpVec);
             this._qYaw.setFromAxisAngle(UP, entry.smoothYaw);
             shadowDecal.quaternion.copy(this._qSlope).multiply(this._qYaw);
           } else {
-            shadowDecal.rotation.y = entry.smoothYaw;
+            shadowDecal.quaternion.setFromAxisAngle(UP, entry.smoothYaw);
           }
-          const scale = Math.max(0.55, 1.85 - alt * 0.007);
-          shadowDecal.scale.setScalar(scale);
-          shadowDecal.material.opacity = Math.min(0.72, Math.max(0.18, 0.68 - alt * 0.0032));
+          // Physically accurate penumbra: crisp tight dark shadow low near sand -> wider softer shadow high in sky!
+          const baseScale = Math.min(1.85, 0.92 + alt * 0.0042);
+          shadowDecal.scale.set(baseScale * (1 - fold * 0.42), 1, baseScale);
+          shadowDecal.material.opacity = Math.min(0.76, Math.max(0.16, 0.72 - alt * 0.0034));
         }
       } else if (item.role === 'crab') {
-        // Terrain-slope alignment + velocity-gated tripod scuttle (stationary crabs STAY STILL!)
         if (layout) {
           const n = getBeachNormal(entry.smoothPos.x, entry.smoothPos.z, layout, this._tmpNorm);
           this._tmpVec.set(n.x, n.y, n.z);
           this._qSlope.setFromUnitVectors(UP, this._tmpVec);
+          entry.smoothSlope.slerp(this._qSlope, Math.min(1, dt * 12));
         } else {
-          this._qSlope.identity();
+          entry.smoothSlope.identity();
         }
-        this._qYaw.setFromAxisAngle(UP, entry.smoothYaw);
-        const activeMove = Math.min(1, speed / 22);
-        entry.gaitPhase += dt * (2.0 + activeMove * 18.0);
-        const bodyBob = activeMove * Math.sin(entry.gaitPhase * 2) * 0.22;
-        mesh.position.y += bodyBob;
-        mesh.quaternion.copy(this._qSlope).multiply(this._qYaw);
+        // Subtle authentic sideways scuttle body cant when darting fast (snaps claws-first on lunge/stop!)
+        const activeMove = item.burrowed ? 0 : Math.min(1, speed / 22);
+        const moveAngle = speed > 10 ? Math.atan2(vx, vz) : entry.smoothYaw;
+        let latDiff = moveAngle - entry.smoothYaw;
+        while (latDiff > Math.PI) latDiff -= Math.PI * 2;
+        while (latDiff < -Math.PI) latDiff += Math.PI * 2;
+        const targetCant = (item.lunge || item.snap || item.burrowed) ? 0 : Math.max(-0.42, Math.min(0.42, Math.sin(latDiff) * 0.45 * activeMove));
+        entry.smoothCant += (targetCant - entry.smoothCant) * Math.min(1, dt * 10);
 
-        const amp = activeMove * 0.34;
+        this._qYaw.setFromAxisAngle(UP, entry.smoothYaw + entry.smoothCant);
+        entry.gaitPhase += dt * (activeMove * 20.0);
+        const bodyBob = activeMove * Math.sin(entry.gaitPhase * 2) * 0.24;
+        mesh.position.y += bodyBob;
+        mesh.quaternion.copy(entry.smoothSlope).multiply(this._qYaw);
+
+        if (parts.burrowMound) {
+          parts.burrowMound.visible = Boolean(item.burrowed);
+        }
+
+        // FIXED LEG-LIFT ROTATION SIGNS: legsL (-X) lift UP with NEGATIVE rotZ; legsR (+X) lift UP with POSITIVE rotZ!
+        const amp = activeMove * 0.36;
         parts.legsL?.forEach((leg, i) => {
           const ph = entry.gaitPhase + (i % 2 === 0 ? 0 : Math.PI);
           leg.rotation.y = Math.sin(ph) * amp;
-          leg.rotation.z = Math.max(0, Math.cos(ph)) * amp * 0.7;
+          leg.rotation.z = -Math.max(0, Math.cos(ph)) * amp * 0.82;
         });
         parts.legsR?.forEach((leg, i) => {
           const ph = entry.gaitPhase + (i % 2 === 0 ? Math.PI : 0);
           leg.rotation.y = Math.sin(ph) * amp;
-          leg.rotation.z = -Math.max(0, Math.cos(ph)) * amp * 0.7;
+          leg.rotation.z = Math.max(0, Math.cos(ph)) * amp * 0.82;
         });
         if (parts.clawL && parts.clawR) {
-          const menace = item.state === 'telegraph' || item.state === 'lunge' ? 0.32 : 0.05;
-          parts.clawL.rotation.x = -menace - Math.sin(time * 3.2) * 0.05;
-          parts.clawR.rotation.x = -menace - Math.cos(time * 3.0) * 0.05;
+          const snapping = Boolean(item.snap || item.lunge || item.state === 'telegraph' || item.state === 'lunge');
+          const menace = snapping ? 0.42 : 0.08;
+          const snapPulse = snapping ? Math.sin(time * 28) * 0.18 : Math.sin(time * 3.0) * 0.04;
+          parts.clawL.rotation.set(-menace, snapPulse, 0);
+          parts.clawR.rotation.set(-menace, -snapPulse, 0);
         }
       } else if (item.role === 'raccoon') {
         if (layout) {
           const n = getBeachNormal(entry.smoothPos.x, entry.smoothPos.z, layout, this._tmpNorm);
           this._tmpVec.set(n.x, n.y, n.z);
           this._qSlope.setFromUnitVectors(UP, this._tmpVec);
+          entry.smoothSlope.slerp(this._qSlope, Math.min(1, dt * 10));
         } else {
-          this._qSlope.identity();
+          entry.smoothSlope.identity();
         }
         this._qYaw.setFromAxisAngle(UP, entry.smoothYaw);
-        const activeMove = Math.min(1, speed / 20);
-        entry.gaitPhase += dt * (1.8 + activeMove * 9.5);
-        const boundPitch = activeMove * Math.sin(entry.gaitPhase) * 0.08;
-        this._eulerLocal.set(boundPitch, 0, 0, 'YXZ');
+        const activeMove = Math.min(1, speed / 22);
+        const gallopBlend = Math.max(0, Math.min(1, (speed - 56) / 24));
+        entry.gaitPhase += dt * (activeMove > 0.05 ? 3.5 + activeMove * 8.5 + gallopBlend * 3.5 : 0);
+
+        const pounceHop = item.lunge ? 1.8 : 0;
+        const boundPitch = activeMove * Math.sin(entry.gaitPhase) * (0.07 + gallopBlend * 0.10) + (item.lunge ? -0.18 : 0);
+        const bankRoll = Math.max(-0.22, Math.min(0.22, -turnRate * 0.08 * activeMove));
+        this._eulerLocal.set(boundPitch, 0, bankRoll, 'YXZ');
         this._qLocal.setFromEuler(this._eulerLocal);
-        mesh.quaternion.copy(this._qSlope).multiply(this._qYaw).multiply(this._qLocal);
+        mesh.position.y += pounceHop + activeMove * Math.abs(Math.sin(entry.gaitPhase)) * (0.28 + gallopBlend * 0.45);
+        mesh.quaternion.copy(entry.smoothSlope).multiply(this._qYaw).multiply(this._qLocal);
 
-        const stride = activeMove * 0.58;
-        if (parts.legFL) parts.legFL.rotation.x = Math.sin(entry.gaitPhase) * stride;
-        if (parts.legRR) parts.legRR.rotation.x = Math.sin(entry.gaitPhase) * stride;
-        if (parts.legFR) parts.legFR.rotation.x = Math.sin(entry.gaitPhase + Math.PI) * stride;
-        if (parts.legRL) parts.legRL.rotation.x = Math.sin(entry.gaitPhase + Math.PI) * stride;
-        if (parts.head) parts.head.rotation.y = Math.sin(time * 2.4 + item.x * 0.02) * 0.16;
-        if (parts.tail) parts.tail.rotation.y = Math.sin(entry.gaitPhase * 0.65) * 0.24;
+        const stride = activeMove * (0.56 + gallopBlend * 0.24);
+        const swipe = item.interact ? Math.sin(time * 22) * 0.75 : 0;
+        // Blend diagonal trot -> bounding rotary gallop when sprinting!
+        const frontPhaseDiff = Math.PI * (1 - gallopBlend * 0.78);
+        if (parts.legFL) parts.legFL.rotation.x = Math.sin(entry.gaitPhase) * stride - (item.lunge ? 0.65 : 0) + swipe;
+        if (parts.legFR) parts.legFR.rotation.x = Math.sin(entry.gaitPhase + frontPhaseDiff) * stride - (item.lunge ? 0.65 : 0);
+        if (parts.legRR) parts.legRR.rotation.x = Math.sin(entry.gaitPhase + Math.PI * 0.15) * stride;
+        if (parts.legRL) parts.legRL.rotation.x = Math.sin(entry.gaitPhase + Math.PI * 0.15 + frontPhaseDiff) * stride;
+        // Fixed static entity seed (ZERO 30Hz item.x head jitter!)
+        if (parts.head) {
+          const sniffPitch = item.sense ? -0.25 : activeMove < 0.08 ? 0.14 + Math.sin(time * 3.2 + entry.seed) * 0.05 : 0;
+          parts.head.rotation.set(sniffPitch, Math.sin(time * 2.1 + entry.seed) * (activeMove > 0.1 ? 0.12 : 0.20), 0);
+        }
+        if (parts.tail) {
+          parts.tail.rotation.set(gallopBlend * 0.22, activeMove > 0.05 ? Math.sin(entry.gaitPhase * 0.7) * 0.26 : Math.sin(time * 1.1 + entry.seed) * 0.05, 0);
+        }
       } else if (item.role === 'shark') {
-        const targetRoll = Math.max(-0.42, Math.min(0.42, -turnRate * 0.22));
+        const targetRoll = Math.max(-0.50, Math.min(0.50, -turnRate * 0.25));
+        const targetPitch = Math.max(-0.48, Math.min(0.45, -vy * 0.025 + (item.lunge ? -0.18 : 0)));
         entry.smoothRoll += (targetRoll - entry.smoothRoll) * (1 - Math.exp(-6 * dt));
+        entry.smoothPitch += (targetPitch - entry.smoothPitch) * (1 - Math.exp(-7 * dt));
         mesh.rotation.order = 'YXZ';
-        mesh.rotation.set(0, entry.smoothYaw, entry.smoothRoll);
+        mesh.rotation.set(entry.smoothPitch, entry.smoothYaw, entry.smoothRoll);
 
-        const speedFactor = Math.max(0.55, Math.min(2.1, speed / 52));
-        entry.gaitPhase += dt * (5.2 * speedFactor);
+        const lungeMult = item.lunge ? 2.2 : 1.0;
+        const speedFactor = Math.max(0.55, Math.min(2.2, speed / 52));
+        entry.gaitPhase += dt * (5.5 * speedFactor * lungeMult);
+        const swimAmp = (0.72 + speedFactor * 0.35) * (item.lunge ? 1.45 : 1.0);
         if (entry.sharkShaderRef?.ref) {
           entry.sharkShaderRef.ref.uniforms.uSwimPhase.value = entry.gaitPhase;
-          entry.sharkShaderRef.ref.uniforms.uSwimAmp.value = 0.72 + speedFactor * 0.35;
+          entry.sharkShaderRef.ref.uniforms.uSwimAmp.value = swimAmp;
+        }
+        if (parts.sharkDepthRef?.ref) {
+          parts.sharkDepthRef.ref.uniforms.uSwimPhase.value = entry.gaitPhase;
+          parts.sharkDepthRef.ref.uniforms.uSwimAmp.value = swimAmp;
         }
       }
     }

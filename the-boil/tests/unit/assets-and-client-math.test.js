@@ -32,13 +32,13 @@ function readPngHeader(filepath) {
 }
 
 describe('Blender 5.3 sculpted GLB models, PBR textures & headless Three.js renderer math', () => {
-  it('validates all 13 Blender .glb assets have expected anatomical nodes, normals, UVs, and vertex colors', () => {
+  it('validates all 14 Blender .glb assets have expected anatomical nodes, normals, UVs, and vertex colors', () => {
     const expectations = {
       'hatchling_hero.glb': ['Carapace', 'Head', 'FlipperFL', 'FlipperFR', 'FlipperRL', 'FlipperRR', 'Tail'],
       'hatchling_swarm.glb': ['HatchlingSwarm'],
-      'predator_gull.glb': ['Body', 'Tail', 'WingL_Inner', 'WingL_Outer', 'WingR_Inner', 'WingR_Outer'],
+      'predator_gull.glb': ['Body', 'Legs', 'Tail', 'WingL_Inner', 'WingL_Outer', 'WingR_Inner', 'WingR_Outer'],
       'predator_crab.glb': ['Carapace', 'ClawL', 'ClawR', 'LegL0', 'LegR3'],
-      'predator_crab_soft.glb': ['Carapace', 'ClawL', 'ClawR'],
+      'predator_crab_soft.glb': ['Carapace', 'ClawL', 'ClawR', 'LegL0', 'LegR2'],
       'predator_raccoon.glb': ['Body', 'Head', 'Tail', 'LegFL', 'LegFR', 'LegRL', 'LegRR'],
       'predator_shark.glb': ['Shark'],
       'sealion.glb': ['Body', 'NeckHead', 'FlipperL', 'FlipperR'],
@@ -47,6 +47,7 @@ describe('Blender 5.3 sculpted GLB models, PBR textures & headless Three.js rend
       'eggshell_half.glb': ['EggshellHalf'],
       'lantern_post.glb': ['TimberPost', 'LanternFixture'],
       'seaweed_clump.glb': ['SeaweedClump'],
+      'beach_mine.glb': ['BeachMine'],
     };
 
     for (const [file, requiredNodes] of Object.entries(expectations)) {
@@ -167,5 +168,28 @@ describe('Blender 5.3 sculpted GLB models, PBR textures & headless Three.js rend
     assert.equal(VoiceManager.computeProximityGain(500, false), 0);
     assert.ok(VoiceManager.computeProximityGain(500, true) > 0.2, 'Carried screams must propagate up to 750u');
     assert.equal(VoiceManager.computeProximityGain(750, true), 0);
+  });
+
+  it('enforces strict <= 1,000 LoC cap across every source file in the-boil/', () => {
+    const rootDir = path.resolve(__dirname, '../..');
+    const exts = new Set(['.js', '.css', '.html', '.py', '.mjs', '.cjs']);
+    const skip = new Set(['node_modules', 'dist', 'playwright-report', 'test-results', 'certs']);
+    const violations = [];
+
+    function walk(dir) {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (skip.has(entry.name)) continue;
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) walk(full);
+        else if (exts.has(path.extname(entry.name))) {
+          const lines = fs.readFileSync(full, 'utf8').split(/\r?\n/).length;
+          if (lines > 1000) {
+            violations.push(`${path.relative(rootDir, full)} (${lines} lines)`);
+          }
+        }
+      }
+    }
+    walk(rootDir);
+    assert.deepEqual(violations, [], `Files exceeding 1,000 LoC cap: ${violations.join(', ')}`);
   });
 });

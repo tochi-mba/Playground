@@ -1,0 +1,620 @@
+import {
+  BALANCE,
+  HISTORY_TICKS,
+  MAX_REWIND_MS,
+  MODES,
+  ROLES,
+  TICK_RATE,
+  TURTLE_STATE,
+  WORLD,
+} from '../../shared/constants.js';
+import {
+  clamp,
+  getBeachHeight,
+  getWaterHeight,
+  getWaveState,
+  isInsideSeaOats,
+  isInsideSeaweed,
+  resolveObstacleCollision,
+} from '../../shared/terrain.js';
+
+function distPointToSegment2D(px, pz, ax, az, bx, bz) {
+  const abx = bx - ax;
+  const abz = bz - az;
+  const denom = abx * abx + abz * abz;
+  const t = denom > 0.0001 ? clamp(((px - ax) * abx + (pz - az) * abz) / denom, 0, 1) : 0;
+  return Math.hypot(px - (ax + abx * t), pz - (az + abz * t));
+}
+
+export function spawnPredatorActor(sim, actor, role) {
+  actor.role = role;
+  actor.vx = 0;
+  actor.vy = 0;
+  actor.vz = 0;
+  actor.diving = false;
+  actor.diveTimer = 0;
+  actor.burrowed = false;
+  actor.carryingId = -1;
+  actor.carryingIsHuman = false;
+  actor.carryTimer = 0;
+  actor.eatLockTimer = 0;
+  actor.stuffedTimer = 0;
+  actor.bellyPips = 0;
+  actor.bellyDecayTimer = 0;
+  actor.lungeTimer = 0;
+  actor.diveEnergy = 0;
+  actor.submerged = false;
+  actor.scaredTimer = 0;
+
+  if (role === ROLES.SEAGULL) {
+    actor.x = -220 + sim.rng() * 440;
+    actor.z = -170 + sim.rng() * 190;
+    actor.y = getBeachHeight(actor.x, actor.z, sim.layout) + 92;
+    actor.yaw = Math.PI * 0.85;
+  } else if (role === ROLES.CRAB) {
+    const burrow = sim.layout.burrows[Math.floor(sim.rng() * sim.layout.burrows.length)];
+    actor.x = burrow.x;
+    actor.z = burrow.z;
+    actor.y = getBeachHeight(actor.x, actor.z, sim.layout) + 0.05;
+    actor.yaw = Math.PI;
+  } else if (role === ROLES.RACCOON) {
+    actor.x = -240 + sim.rng() * 480;
+    actor.z = -245;
+    actor.y = getBeachHeight(actor.x, actor.z, sim.layout) + 0.05;
+    actor.yaw = Math.PI;
+  } else if (role === ROLES.SHARK) {
+    actor.x = -240 + sim.rng() * 480;
+    actor.z = 315;
+    actor.y = Math.max(
+      getBeachHeight(actor.x, actor.z, sim.layout) + 4.8,
+      getWaterHeight(actor.x, actor.z, sim.matchTime, sim.layout) - 5.0
+    );
+    actor.yaw = Math.PI;
+  }
+  actor.input.yaw = actor.yaw;
+}
+
+export function emitCrabSeismicSense(sim, a) {
+  const inHomeBurrow = sim.layout.burrows.some((b) => Math.hypot(b.x - a.x, b.z - a.z) < b.radius + 14);
+  const senseRange = inHomeBurrow ? 290 : 200;
+  const pings = [];
+  for (const nr of sim.noiseRipples) {
+    if (Math.hypot(nr.x - a.x, nr.z - a.z) < senseRange + 60) {
+      pings.push({ x: nr.x, z: nr.z, strength: nr.loud ? 1.0 : 0.78 });
+    }
+  }
+  for (const other of sim.players.values()) {
+    if (other.role !== ROLES.TURTLE || other.dead || other.survived) continue;
+    if (other.state === TURTLE_STATE.TUCK || other.state === TURTLE_STATE.PAUSE || other.state === TURTLE_STATE.EGG) continue;
+    const d = Math.hypot(other.x - a.x, other.z - a.z);
+    if (d < senseRange) {
+      pings.push({ x: other.x, z: other.z, strength: other.state === TURTLE_STATE.SPRINT ? 1.0 : 0.65 });
+    }
+  }
+  const stride = 7;
+  const off = sim.tick % stride;
+  let decoys = 0;
+  for (let i = off; i < sim.swarm.count && decoys < 4; i += stride) {
+    if (sim.swarm.isHuman[i] || !sim.swarm.isAlive(i)) continue;
+    const st = sim.swarm.state[i];
+    if (st === TURTLE_STATE.TUCK || st === TURTLE_STATE.PAUSE || st === TURTLE_STATE.EGG) continue;
+    if (Math.hypot(sim.swarm.x[i] - a.x, sim.swarm.z[i] - a.z) < senseRange) {
+      pings.push({ x: sim.swarm.x[i], z: sim.swarm.z[i], strength: st === TURTLE_STATE.SPRINT ? 0.9 : 0.55 });
+      decoys++;
+    }
+  }
+  if (pings.length > 0) {
+    sim.io.to(a.id).emit('sense_pings', { role: ROLES.CRAB, pings, silent: true });
+  }
+}
+
+export function handlePredatorAbility(sim, a) {
+  if (a.abilityCooldown > 0 || a.stuffedTimer > 0) return;
+
+  if (a.role === ROLES.SEAGULL) {
+    a.abilityCooldown = 8.5;
+    const sx = clamp(a.x + Math.sin(a.yaw) * 75, WORLD.MIN_X + 20, WORLD.MAX_X - 20);
+    const sz = clamp(a.z + Math.cos(a.yaw) * 75, WORLD.MIN_Z + 20, WORLD.MAX_Z - 20);
+    sim.swarm.applyScatterImpulse(sx, sz, 210, 62);
+    sim.io.to(sim.room.code).emit('game_event', {
+      type: 'gull_screech',
+      actorId: a.id,
+      x: sx,
+      y: a.y,
+      z: sz,
+    });
+  } else if (a.role === ROLES.CRAB) {
+    const wave = getWaveState(sim.matchTime, a.x);
+    if (!a.burrowed && (a.carryingId >= 0 || a.z > wave.swashZ + 8)) return;
+    a.burrowed = !a.burrowed;
+    a.abilityCooldown = 0.7;
+    a.burrowSenseTimer = a.burrowed ? 0.25 : 0;
+    sim.io.to(sim.room.code).emit('game_event', {
+      type: 'crab_burrow',
+      actorId: a.id,
+      burrowed: a.burrowed,
+      x: a.x,
+      z: a.z,
+    });
+  } else if (a.role === ROLES.RACCOON) {
+    a.abilityCooldown = 6.5;
+    a.senseTimer = 0.45;
+    const pings = [];
+    for (const nr of sim.noiseRipples) {
+      if (Math.hypot(nr.x - a.x, nr.z - a.z) < 420) {
+        pings.push({ x: nr.x, z: nr.z, strength: nr.loud ? 1.0 : 0.8 });
+      }
+    }
+    for (const other of sim.players.values()) {
+      if (other.role !== ROLES.TURTLE || other.dead || other.survived) continue;
+      if (other.state === TURTLE_STATE.TUCK || other.state === TURTLE_STATE.EGG || other.state === TURTLE_STATE.PAUSE) continue;
+      if (other.z > 210) continue;
+      const d = Math.hypot(other.x - a.x, other.z - a.z);
+      const rustlingCover = isInsideSeaweed(other.x, other.z, sim.layout) && Math.hypot(other.vx, other.vz) > 1.5;
+      if (d < 360 && (other.state === TURTLE_STATE.SPRINT || other.state === TURTLE_STATE.CRAWL || rustlingCover || other.voiceSnr > 10)) {
+        pings.push({ x: other.x, z: other.z, strength: other.state === TURTLE_STATE.SPRINT || rustlingCover ? 1.0 : 0.75 });
+      }
+    }
+    let decoys = 0;
+    const start = (sim.tick * 13) % Math.max(1, sim.swarm.count);
+    for (let k = 0; k < sim.swarm.count && decoys < 4; k += 11) {
+      const i = (start + k) % sim.swarm.count;
+      if (sim.swarm.isHuman[i] || !sim.swarm.isAlive(i)) continue;
+      const st = sim.swarm.state[i];
+      if (st === TURTLE_STATE.EGG || st === TURTLE_STATE.TUCK || st === TURTLE_STATE.PAUSE || sim.swarm.z[i] > 210) continue;
+      if (Math.hypot(sim.swarm.x[i] - a.x, sim.swarm.z[i] - a.z) < 320) {
+        pings.push({ x: sim.swarm.x[i], z: sim.swarm.z[i], strength: 0.7 });
+        decoys++;
+      }
+    }
+    sim.io.to(a.id).emit('sense_pings', { role: ROLES.RACCOON, pings, originX: a.x, originZ: a.z });
+  } else if (a.role === ROLES.SHARK) {
+    a.abilityCooldown = 6.5;
+    a.senseTimer = 0.45;
+    const wave = getWaveState(sim.matchTime, a.x);
+    const minWaterZ = wave.swashZ - 12;
+    const pings = [];
+    for (const other of sim.players.values()) {
+      if (other.role !== ROLES.TURTLE || other.dead || other.survived) continue;
+      if (other.z < minWaterZ) continue;
+      if (Math.hypot(other.x - a.x, other.z - a.z) < 420) {
+        pings.push({
+          x: other.x,
+          z: other.z,
+          strength: other.state === TURTLE_STATE.DIVE ? 0.55 : 1.0,
+          diving: other.state === TURTLE_STATE.DIVE,
+        });
+      }
+    }
+    let decoys = 0;
+    const start = (sim.tick * 17) % Math.max(1, sim.swarm.count);
+    for (let k = 0; k < sim.swarm.count && decoys < 5; k += 7) {
+      const i = (start + k) % sim.swarm.count;
+      if (sim.swarm.isHuman[i] || !sim.swarm.isAlive(i)) continue;
+      if (sim.swarm.z[i] < minWaterZ) continue;
+      const st = sim.swarm.state[i];
+      if (st === TURTLE_STATE.EGG) continue;
+      if (Math.hypot(sim.swarm.x[i] - a.x, sim.swarm.z[i] - a.z) < 380) {
+        pings.push({
+          x: sim.swarm.x[i],
+          z: sim.swarm.z[i],
+          strength: st === TURTLE_STATE.DIVE ? 0.5 : 0.85,
+          diving: st === TURTLE_STATE.DIVE,
+        });
+        decoys++;
+      }
+    }
+    sim.io.to(a.id).emit('sense_pings', { role: ROLES.SHARK, pings, originX: a.x, originZ: a.z });
+  }
+}
+
+export function handlePredatorGrabAttempt(sim, a, payload = {}) {
+  if (sim.matchTime < BALANCE.PREDATOR_ENTRY_DELAY_SEC && sim.players.size > 1) return;
+  if (a.carryingId >= 0 || a.eatLockTimer > 0 || a.stuffedTimer > 0 || a.grabCooldown > 0) return;
+
+  if (a.role === ROLES.SEAGULL) {
+    const surfaceAtGull = Math.max(
+      getBeachHeight(a.x, a.z, sim.layout),
+      getWaterHeight(a.x, a.z, sim.matchTime, sim.layout)
+    );
+    if (a.y > surfaceAtGull + 46) {
+      sim.io.to(a.id).emit('game_event', {
+        type: 'grab_miss',
+        actorId: a.id,
+        role: a.role,
+        x: a.x,
+        z: a.z,
+        reason: 'too_high',
+      });
+      return;
+    }
+  }
+
+  const wasBurrowed = a.role === ROLES.CRAB && a.burrowed;
+  a.grabCooldown = a.role === ROLES.CRAB ? 1.15 : a.role === ROLES.SHARK ? 1.35 : 0.95;
+  a.burrowed = false;
+  a.snapTimer = 0.35;
+
+  if (a.role === ROLES.CRAB) {
+    a.lungeTimer = wasBurrowed ? 0.30 : 0.22;
+    a.lungeSpeed = wasBurrowed ? 158 : 122;
+    a.vx = Math.sin(a.yaw) * a.lungeSpeed;
+    a.vz = Math.cos(a.yaw) * a.lungeSpeed;
+    if (wasBurrowed) {
+      sim.io.to(sim.room.code).emit('game_event', { type: 'crab_ambush', actorId: a.id, x: a.x, z: a.z });
+    }
+  } else if (a.role === ROLES.RACCOON) {
+    a.lungeTimer = 0.24;
+    a.lungeSpeed = 94;
+    a.vx = Math.sin(a.yaw) * a.lungeSpeed;
+    a.vz = Math.cos(a.yaw) * a.lungeSpeed;
+  } else if (a.role === ROLES.SHARK) {
+    a.lungeTimer = 0.42;
+    a.lungeSpeed = 148;
+    a.vx = Math.sin(a.yaw) * a.lungeSpeed;
+    a.vz = Math.cos(a.yaw) * a.lungeSpeed;
+    if (a.submerged) {
+      a.submerged = false;
+      a.vy = 28;
+    }
+  }
+
+  const reqMs = clamp(Number(payload.rewindMs) || 0, 0, MAX_REWIND_MS);
+  const ticksBack = Math.min(HISTORY_TICKS - 1, Math.round((reqMs / 1000) * TICK_RATE));
+  const slot = (sim.historyHead - ticksBack + HISTORY_TICKS) % HISTORY_TICKS;
+  const hX = sim.histX[slot];
+  const hZ = sim.histZ[slot];
+
+  const maxOffset = a.role === ROLES.SHARK ? 26 : 22;
+  const maxLunge = a.role === ROLES.SHARK ? 44 : wasBurrowed ? 46 : 38;
+  let sx = Number.isFinite(payload.startX) ? payload.startX : a.x + (a.role === ROLES.SHARK ? Math.sin(a.yaw) * 10 : 0);
+  let sz = Number.isFinite(payload.startZ) ? payload.startZ : a.z + (a.role === ROLES.SHARK ? Math.cos(a.yaw) * 10 : 0);
+  const ds = Math.hypot(sx - a.x, sz - a.z);
+  if (ds > maxOffset) {
+    sx = a.x + ((sx - a.x) / ds) * maxOffset;
+    sz = a.z + ((sz - a.z) / ds) * maxOffset;
+  }
+  let ex = Number.isFinite(payload.endX) ? payload.endX : sx + Math.sin(a.yaw) * (a.role === ROLES.SHARK ? 34 : 28);
+  let ez = Number.isFinite(payload.endZ) ? payload.endZ : sz + Math.cos(a.yaw) * (a.role === ROLES.SHARK ? 34 : 28);
+  const de = Math.hypot(ex - sx, ez - sz);
+  if (de > maxLunge) {
+    ex = sx + ((ex - sx) / de) * maxLunge;
+    ez = sz + ((ez - sz) / de) * maxLunge;
+  }
+
+  const baseRadius =
+    a.role === ROLES.SEAGULL ? 25 : a.role === ROLES.SHARK ? 27 : a.role === ROLES.CRAB ? (wasBurrowed ? 27 : 21) : 23;
+  const waveAtPred = a.role === ROLES.SHARK ? getWaveState(sim.matchTime, a.x) : null;
+
+  let bestId = -1;
+  let bestDist = baseRadius;
+  for (let i = 0; i < sim.swarm.count; i++) {
+    if (!sim.swarm.isAlive(i)) continue;
+    const st = sim.swarm.state[i];
+    if (st === TURTLE_STATE.EGG || st === TURTLE_STATE.CARRIED) continue;
+    if (st === TURTLE_STATE.DIVE && !(a.role === ROLES.SHARK && a.submerged)) continue;
+
+    const tx = hX[i];
+    const tz = hZ[i];
+    if (a.role === ROLES.SHARK && tz < waveAtPred.swashZ - 6) continue;
+    if (a.role === ROLES.SEAGULL && (isInsideSeaweed(tx, tz, sim.layout) || isInsideSeaOats(tx, tz, sim.layout))) continue;
+
+    const effRadius = st === TURTLE_STATE.TUCK ? (a.role === ROLES.SEAGULL ? baseRadius * 0.42 : baseRadius * 0.65) : baseRadius;
+    const d = distPointToSegment2D(tx, tz, sx, sz, ex, ez);
+    if (d < Math.min(bestDist, effRadius)) {
+      bestDist = d;
+      bestId = i;
+    }
+  }
+
+  if (bestId === -1) {
+    a.eatLockTimer = 0.45;
+    sim.io.to(sim.room.code).emit('game_event', {
+      type: 'grab_miss',
+      actorId: a.id,
+      role: a.role,
+      x: ex,
+      z: ez,
+    });
+    return;
+  }
+
+  const humanSocketId = sim.humanTurtleMap.get(bestId);
+  if (humanSocketId) {
+    const victim = sim.players.get(humanSocketId);
+    if (victim && !victim.dead && !victim.survived && victim.grabImmunity <= 0) {
+      victim.state = TURTLE_STATE.CARRIED;
+      victim.carryStruggle = 0;
+      sim.swarm.state[bestId] = TURTLE_STATE.CARRIED;
+      a.carryingId = bestId;
+      a.carryingIsHuman = true;
+      a.carryTimer = BALANCE.LIVE_CARRY_SEC;
+      if (a.role === ROLES.SEAGULL) {
+        a.diving = false;
+        a.diveEnergy = Math.max(a.diveEnergy, 55);
+      }
+      sim.io.to(sim.room.code).emit('game_event', {
+        type: 'human_grabbed',
+        predatorId: a.id,
+        predatorRole: a.role,
+        victimId: victim.id,
+        victimName: victim.name,
+        turtleId: bestId,
+        x: victim.x,
+        z: victim.z,
+      });
+      return;
+    }
+  }
+
+  sim.swarm.markDead(bestId);
+  sim.aiDead++;
+  a.stats.aiEaten++;
+  const isSoloPred = sim.players.size === 1;
+  let penaltyType = 'chew';
+  if (isSoloPred) {
+    a.eatLockTimer = 0.75;
+  } else {
+    a.bellyPips++;
+    a.bellyDecayTimer = BALANCE.CHOKE_WINDOW_SEC;
+    a.eatLockTimer = BALANCE.AI_EAT_LOCK_SEC;
+    if (a.bellyPips >= BALANCE.BELLY_MAX_PIPS) {
+      a.stuffedTimer = BALANCE.STUFFED_STALL_SEC;
+      a.bellyPips = 0;
+      a.bellyDecayTimer = 0;
+      penaltyType = 'stuffed';
+    } else if (a.bellyPips === 2) {
+      a.eatLockTimer = BALANCE.AI_EAT_LOCK_SEC + BALANCE.CHOKE_STALL_SEC * 0.6;
+      penaltyType = 'choke';
+    }
+  }
+
+  sim.swarm.applyScatterImpulse(hX[bestId], hZ[bestId], 78, 52);
+  sim.io.to(sim.room.code).emit('game_event', {
+    type: 'ai_eaten',
+    actorId: a.id,
+    role: a.role,
+    turtleId: bestId,
+    bellyPips: a.bellyPips,
+    penaltyType,
+    x: hX[bestId],
+    z: hZ[bestId],
+  });
+}
+
+export function finishCarryKill(sim, predator) {
+  const tid = predator.carryingId;
+  const victimId = sim.humanTurtleMap.get(tid);
+  const victim = victimId ? sim.players.get(victimId) : null;
+  predator.carryingId = -1;
+  predator.carryingIsHuman = false;
+  predator.carryTimer = 0;
+  predator.eatLockTimer = 1.6;
+  predator.stats.humanCatches++;
+  sim.swarm.markDead(tid);
+
+  if (victim && !victim.dead) {
+    victim.dead = true;
+    victim.state = TURTLE_STATE.DEAD;
+    victim.stats.caughtAtSec = Math.round(sim.matchTime);
+    if (sim.settings.mode === MODES.TURNCOAT) {
+      victim.isSpectating = true;
+      setTimeout(() => {
+        if (!sim.running || sim.ended) return;
+        victim.dead = false;
+        victim.isSpectating = false;
+        spawnPredatorActor(sim, victim, ROLES.CRAB);
+        sim._setBanner(`${victim.name} hatched back as a Ghost Crab!`, 3.5);
+        sim.io.to(victim.id).emit('role_changed', {
+          role: ROLES.CRAB,
+          spawn: { x: victim.x, y: victim.y, z: victim.z, yaw: victim.yaw },
+        });
+      }, 4000);
+    } else {
+      victim.isSpectating = true;
+    }
+
+    sim.io.to(sim.room.code).emit('game_event', {
+      type: 'human_eliminated',
+      predatorId: predator.id,
+      predatorName: predator.name,
+      victimId: victim.id,
+      victimName: victim.name,
+      turtleId: tid,
+      turncoat: sim.settings.mode === MODES.TURNCOAT,
+    });
+  }
+}
+
+export function stepPredatorPlayer(sim, a, dt) {
+  const stallMult = a.stuffedTimer > 0 ? 0.45 : a.eatLockTimer > 0 ? 0.62 : 1.0;
+  const camYaw = a.input.yaw || a.yaw;
+  a.pitch = a.input.pitch || 0;
+  const prevY = a.y;
+
+  const fx = Math.sin(camYaw);
+  const fz = Math.cos(camYaw);
+  const rx = Math.cos(camYaw);
+  const rz = -Math.sin(camYaw);
+  const wx = fx * a.input.moveZ + rx * a.input.moveX;
+  const wz = fz * a.input.moveZ + rz * a.input.moveX;
+  const wLen = Math.hypot(wx, wz);
+
+  if (a.role === ROLES.SEAGULL) {
+    const steerYaw = camYaw + a.input.moveX * 0.55;
+    let dy = steerYaw - a.yaw;
+    while (dy > Math.PI) dy -= Math.PI * 2;
+    while (dy < -Math.PI) dy += Math.PI * 2;
+    a.yaw += clamp(dy, -4.4 * dt, 4.4 * dt);
+
+    const scared = a.scaredTimer > 0;
+    a.diving = Boolean(a.input.attack && a.stuffedTimer <= 0 && !scared && a.carryingId < 0);
+
+    const groundY = getBeachHeight(a.x, a.z, sim.layout);
+    const waterY = getWaterHeight(a.x, a.z, sim.matchTime, sim.layout);
+    const surfaceY = Math.max(groundY, waterY);
+
+    if (a.diving) a.diveEnergy = Math.min(82, a.diveEnergy + dt * 68);
+    else a.diveEnergy = Math.max(0, a.diveEnergy - dt * 42);
+
+    const throttle = a.input.moveZ < -0.2 ? 0.42 : a.input.moveZ > 0.2 ? 1.15 : 0.88;
+    const wetPen = a.wetFeathersTimer > 0 ? 0.72 : 1.0;
+    const airSpeed = ((a.input.sprint ? 128 : 94) * throttle + a.diveEnergy * 0.95) * stallMult * wetPen;
+
+    a.vx += (Math.sin(a.yaw) * airSpeed - a.vx) * Math.min(1, dt * 4.2);
+    a.vz += (Math.cos(a.yaw) * airSpeed - a.vz) * Math.min(1, dt * 4.2);
+    a.x += a.vx * dt;
+    a.z += a.vz * dt;
+
+    if (scared) {
+      a.y += (surfaceY + 138 - a.y) * Math.min(1, dt * 3.5);
+    } else if (a.diving) {
+      const steep = clamp(0.65 + Math.max(0, a.pitch) * 0.6, 0.55, 1.35);
+      a.y += (surfaceY + 11 - a.y) * Math.min(1, dt * 4.6 * steep);
+    } else {
+      const zoomClimb = a.diveEnergy * 0.58;
+      const desiredAgl = a.input.dive ? 142 : a.carryingId >= 0 ? 105 : a.stuffedTimer > 0 ? 38 : 88;
+      a.y += (surfaceY + desiredAgl + zoomClimb - a.y) * Math.min(1, dt * (a.input.dive ? 3.8 : 2.9));
+    }
+
+    const minFlyY = surfaceY + 5.8;
+    if (a.y < minFlyY) a.y = minFlyY;
+    a.vy = (a.y - prevY) / Math.max(0.008, dt);
+
+    const wave = getWaveState(sim.matchTime, a.x);
+    if (a.z > wave.swashZ + 35 && a.y < waterY + 9.5) {
+      if (a.wetFeathersTimer <= 0.1) {
+        sim.io.to(sim.room.code).emit('game_event', { type: 'wave_tumble', x: a.x, z: a.z });
+      }
+      a.wetFeathersTimer = 2.2;
+    }
+  } else if (a.role === ROLES.CRAB) {
+    let dy = camYaw - a.yaw;
+    while (dy > Math.PI) dy -= Math.PI * 2;
+    while (dy < -Math.PI) dy += Math.PI * 2;
+    a.yaw += clamp(dy, -10.5 * dt, 10.5 * dt);
+
+    const wave = getWaveState(sim.matchTime, a.x);
+    if (a.burrowed && a.z > wave.swashZ + 12) {
+      a.burrowed = false;
+      sim.io.to(sim.room.code).emit('game_event', { type: 'crab_burrow', actorId: a.id, burrowed: false, x: a.x, z: a.z });
+    }
+
+    if (a.burrowed) {
+      a.burrowSenseTimer -= dt;
+      if (a.burrowSenseTimer <= 0) {
+        a.burrowSenseTimer = 1.15;
+        emitCrabSeismicSense(sim, a);
+      }
+      a.stamina = Math.min(100, a.stamina + dt * 28);
+    } else if (a.input.sprint && wLen > 0.05) {
+      a.stamina = Math.max(0, a.stamina - dt * 20);
+    } else {
+      a.stamina = Math.min(100, a.stamina + dt * 24);
+    }
+
+    if (a.lungeTimer > 0) {
+      a.x += a.vx * dt;
+      a.z += a.vz * dt;
+      a.vx *= Math.max(0, 1 - dt * 3.5);
+      a.vz *= Math.max(0, 1 - dt * 3.5);
+    } else {
+      const lateralBoost = Math.abs(a.input.moveX) > Math.abs(a.input.moveZ) ? 1.18 : 1.0;
+      const canSprint = a.input.sprint && a.stamina > 4;
+      const speed = (a.burrowed ? 10 : canSprint ? 94 : 66) * lateralBoost * stallMult;
+      const tvx = wLen > 0.02 ? (wx / wLen) * speed : 0;
+      const tvz = wLen > 0.02 ? (wz / wLen) * speed : 0;
+      a.vx += (tvx - a.vx) * Math.min(1, dt * 14.0);
+      a.vz += (tvz - a.vz) * Math.min(1, dt * 14.0);
+      a.x += a.vx * dt;
+      a.z += a.vz * dt;
+    }
+
+    resolveObstacleCollision(a, 5.5, sim.layout);
+    if (a.z > wave.swashZ + 48) a.z = wave.swashZ + 48;
+    const targetY = getBeachHeight(a.x, a.z, sim.layout) + (a.burrowed ? -5.6 : 0.05);
+    a.y += (targetY - a.y) * Math.min(1, dt * 10.0);
+    a.vy = (a.y - prevY) / Math.max(0.008, dt);
+  } else if (a.role === ROLES.RACCOON) {
+    let dy = camYaw - a.yaw;
+    while (dy > Math.PI) dy -= Math.PI * 2;
+    while (dy < -Math.PI) dy += Math.PI * 2;
+    a.yaw += clamp(dy, -9.5 * dt, 9.5 * dt);
+
+    const wave = getWaveState(sim.matchTime, a.x);
+    const inWet = a.z > wave.swashZ - 12;
+
+    if (a.lungeTimer > 0) {
+      a.x += a.vx * dt;
+      a.z += a.vz * dt;
+      a.vx *= Math.max(0, 1 - dt * 3.8);
+      a.vz *= Math.max(0, 1 - dt * 3.8);
+    } else {
+      const speed = (a.input.sprint ? 82 : 54) * (inWet ? 0.72 : 1.0) * stallMult;
+      const tvx = wLen > 0.02 ? (wx / wLen) * speed : 0;
+      const tvz = wLen > 0.02 ? (wz / wLen) * speed : 0;
+      a.vx += (tvx - a.vx) * Math.min(1, dt * 8.5);
+      a.vz += (tvz - a.vz) * Math.min(1, dt * 8.5);
+      a.x += a.vx * dt;
+      a.z += a.vz * dt;
+    }
+
+    resolveObstacleCollision(a, 7.0, sim.layout);
+    const maxRaccoonZ = wave.swashZ + 34;
+    if (wave.isSurging && a.z > wave.swashZ + 10) {
+      a.vz -= 72 * dt;
+      a.z -= 32 * dt;
+    }
+    if (a.z > maxRaccoonZ) {
+      a.z = maxRaccoonZ;
+      a.vz = Math.min(0, a.vz);
+    }
+    if (Math.hypot(a.x - sim.seaLion.x, a.z - sim.seaLion.z) < 32) {
+      sim._checkWakeSeaLion(a.x, a.z, 40);
+    }
+    a.y = getBeachHeight(a.x, a.z, sim.layout) + 0.05;
+    a.vy = (a.y - prevY) / Math.max(0.008, dt);
+  } else if (a.role === ROLES.SHARK) {
+    const steerYaw = camYaw + a.input.moveX * 0.65;
+    let dy = steerYaw - a.yaw;
+    while (dy > Math.PI) dy -= Math.PI * 2;
+    while (dy < -Math.PI) dy += Math.PI * 2;
+    const pivotBoost = a.input.moveZ < -0.2 ? 1.45 : 1.0;
+    a.yaw += clamp(dy, -4.6 * pivotBoost * dt, 4.6 * pivotBoost * dt);
+
+    const wave = getWaveState(sim.matchTime, a.x);
+    a.submerged = Boolean(a.input.dive && a.lungeTimer <= 0);
+    const crestBonus = Math.abs(a.z - wave.breakCrestZ) < 30 ? 1.26 : 1.0;
+
+    if (a.lungeTimer > 0) {
+      a.x += a.vx * dt;
+      a.z += a.vz * dt;
+      a.vx *= Math.max(0, 1 - dt * 2.2);
+      a.vz *= Math.max(0, 1 - dt * 2.2);
+    } else {
+      const throttle = a.input.moveZ < -0.2 ? 0.22 : a.input.moveZ > 0.2 ? 1.05 : 0.48;
+      const speed = (a.input.sprint ? 114 : 78) * throttle * crestBonus * stallMult;
+      a.vx += (Math.sin(a.yaw) * speed - a.vx) * Math.min(1, dt * 4.8);
+      a.vz += (Math.cos(a.yaw) * speed - a.vz) * Math.min(1, dt * 4.8);
+      a.x += a.vx * dt;
+      a.z += a.vz * dt;
+    }
+
+    resolveObstacleCollision(a, 7.5, sim.layout);
+    const minZ = Math.max(168, wave.swashZ + 18);
+    if (a.z < minZ) {
+      a.z += (minZ - a.z) * Math.min(1, dt * 10);
+      a.vz = Math.max(a.vz, 12);
+    }
+    const waterY = getWaterHeight(a.x, a.z, sim.matchTime, sim.layout);
+    const floorY = getBeachHeight(a.x, a.z, sim.layout) + 4.4;
+    const targetY = a.submerged
+      ? Math.max(floorY, waterY - 12.0)
+      : Math.max(floorY, waterY - (a.lungeTimer > 0 ? 3.2 : 5.0));
+    a.y += (targetY - a.y) * Math.min(1, dt * 6.5);
+    a.vy = (a.y - prevY) / Math.max(0.008, dt);
+  }
+
+  a.x = clamp(a.x, WORLD.MIN_X + 25, WORLD.MAX_X - 25);
+  a.z = clamp(a.z, WORLD.MIN_Z + 20, WORLD.MAX_Z - 15);
+}
