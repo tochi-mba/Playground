@@ -25,6 +25,7 @@ import {
   handlePredatorAbility,
   handlePredatorGrabAttempt,
   finishCarryKill,
+  stepPredatorCarry,
   stepPredatorPlayer,
 } from './sim/PredatorSim.js';
 import {
@@ -50,6 +51,7 @@ export class GameSim {
     this.swarm = new SwarmEngine(this.totalTurtles);
 
     this.players = new Map();
+    this.nextTrailIndex = 0;
     this.humanTurtleMap = new Map();
     this.aiPredators = [];
 
@@ -111,6 +113,7 @@ export class GameSim {
       role,
       originalRole: opts.originalRole || role,
       shellTint: opts.shellTint || 'olive',
+      trailHue: Math.round((168 + this.nextTrailIndex++ * 137.508) % 360),
       audioMode: opts.audioMode || 'headphones',
       cluster: opts.cluster || 'A',
       turtleId: opts.turtleId ?? -1,
@@ -134,6 +137,9 @@ export class GameSim {
       grabImmunity: opts.grabImmunity ?? 0,
       selfRightProg: 0,
       carryStruggle: 0,
+      carryByRole: null,
+      preyStruggle: 0,
+      clampCooldown: 0,
       lastCloseCallSec: -10,
       lastChirpSec: -10,
       lastWaveTumbleSec: -10,
@@ -576,6 +582,11 @@ export class GameSim {
           );
           return;
         }
+        // Heroic teammate rescue: pressing [E] near a carried friend boosts their escape struggle by +35%!
+        if (other.state === TURTLE_STATE.CARRIED && Math.hypot(other.x - a.x, other.z - a.z) < 42) {
+          tryEscapeCarry(this, other, 0.35);
+          return;
+        }
       }
       return;
     }
@@ -586,6 +597,7 @@ export class GameSim {
           sw.scatteredTimer = 18;
           a.interactTimer = 0.38;
           a.stats.coverFlushed++;
+          a.chaseTimer = 2.5;
           this.swarm.applyScatterImpulse(sw.x, sw.z, 78, 52);
           this.io.to(this.room.code).emit('game_event', { type: 'seaweed_flushed', id: sw.id, actorId: a.id, x: sw.x, z: sw.z });
           return;
@@ -598,6 +610,7 @@ export class GameSim {
           this.driftwoodCd.set(d.id, this.matchTime);
           a.interactTimer = 0.38;
           a.stats.coverFlushed++;
+          a.chaseTimer = 2.5;
           this.swarm.applyScatterImpulse(d.x, d.z, 84, 54);
           this.io.to(this.room.code).emit('game_event', { type: 'driftwood_flipped', id: d.id, flipped: d.flipped, actorId: a.id, x: d.x, z: d.z });
           return;
@@ -834,6 +847,7 @@ export class GameSim {
     if (a.stuffedTimer > 0) a.stuffedTimer = Math.max(0, a.stuffedTimer - dt);
     if (a.abilityCooldown > 0) a.abilityCooldown = Math.max(0, a.abilityCooldown - dt);
     if (a.grabCooldown > 0) a.grabCooldown = Math.max(0, a.grabCooldown - dt);
+    if (a.clampCooldown > 0) a.clampCooldown = Math.max(0, a.clampCooldown - dt);
     if (a.wetFeathersTimer > 0) a.wetFeathersTimer = Math.max(0, a.wetFeathersTimer - dt);
     if (a.lungeTimer > 0) a.lungeTimer = Math.max(0, a.lungeTimer - dt);
     if (a.snapTimer > 0) a.snapTimer = Math.max(0, a.snapTimer - dt);
@@ -851,34 +865,7 @@ export class GameSim {
 
     if (a.dead || a.survived) return;
 
-    if (a.carryingId >= 0) {
-      a.carryTimer -= dt;
-      const victimId = this.humanTurtleMap.get(a.carryingId);
-      const victim = victimId ? this.players.get(victimId) : null;
-      if (victim) {
-        if (a.role === ROLES.SEAGULL) {
-          victim.x = a.x + Math.sin(a.yaw) * 2.0;
-          victim.y = a.y - 4.8;
-          victim.z = a.z + Math.cos(a.yaw) * 2.0;
-        } else if (a.role === ROLES.CRAB) {
-          victim.x = a.x + Math.sin(a.yaw) * 7.4;
-          victim.y = a.y + 3.6;
-          victim.z = a.z + Math.cos(a.yaw) * 7.4;
-        } else if (a.role === ROLES.RACCOON) {
-          victim.x = a.x + Math.sin(a.yaw) * 14.0;
-          victim.y = a.y + 6.0;
-          victim.z = a.z + Math.cos(a.yaw) * 14.0;
-        } else {
-          victim.x = a.x + Math.sin(a.yaw) * 16.5;
-          victim.y = a.y - 1.0;
-          victim.z = a.z + Math.cos(a.yaw) * 16.5;
-        }
-        this.swarm.x[a.carryingId] = victim.x;
-        this.swarm.y[a.carryingId] = victim.y;
-        this.swarm.z[a.carryingId] = victim.z;
-      }
-      if (a.carryTimer <= 0) finishCarryKill(this, a);
-    }
+    if (a.carryingId >= 0) stepPredatorCarry(this, a, dt);
 
     if (a.role === ROLES.TURTLE) stepTurtlePlayer(this, a, dt);
     else stepPredatorPlayer(this, a, dt);

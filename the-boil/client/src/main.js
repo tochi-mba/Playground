@@ -37,9 +37,19 @@ class BoilApp {
     this.predatorModels = new PredatorModels(this.sceneMgr.scene);
     this.vfx = new VisualEffects(this.sceneMgr.scene);
 
-    // Preload Blender 5.3 sculpted PBR .glb models & seamless PBR textures immediately
+    // Preload Blender 5.3 sculpted PBR .glb models & seamless PBR textures progressively
+    // so slow textures on mobile Wi-Fi NEVER stall already-downloaded turtle/predator models!
     const maxAniso = this.sceneMgr.renderer.capabilities.getMaxAnisotropy?.() || 8;
-    loadGameAssets(maxAniso).then((assets) => {
+    loadGameAssets(maxAniso, (assets, { kind, key }) => {
+      this.assets = assets;
+      if (kind === 'model' && (key === 'hatchlingHero' || key === 'hatchlingSwarm')) {
+        this.swarmRenderer.setAssets(assets);
+      } else if (kind === 'model' && (key === 'gull' || key === 'crab' || key === 'crabSoft' || key === 'raccoon' || key === 'shark' || key === 'sealion')) {
+        this.predatorModels.setAssets(assets);
+      } else if (kind === 'texture' && (key === 'eggshellAlbedo' || key === 'eggshellNormal' || key === 'eggshellTransmittance')) {
+        this.eggSeq.setAssets(assets);
+      }
+    }).then((assets) => {
       this.assets = assets;
       this.beach.setAssets(assets);
       this.swarmRenderer.setAssets(assets);
@@ -102,7 +112,7 @@ class BoilApp {
     this._soloRole = ROLES.TURTLE;
     this._insideNestPit = false;
     this._wasTurtleDiving = false;
-    this._gullStoopGrabbed = false;
+    this._stoopPending = false;
     this._activeArtillery = [];
 
     // Unified cross-platform input controller
@@ -203,7 +213,7 @@ class BoilApp {
       this._activeArtillery = [];
       this._insideNestPit = false;
       this._wasTurtleDiving = false;
-      this._gullStoopGrabbed = false;
+      this._stoopPending = false;
 
       this.sceneMgr.setBiome(snap.biome);
       this.beach.build(this.layout, snap.biome);
@@ -293,12 +303,27 @@ class BoilApp {
       this.aiPreds = st.aiPreds || [];
       this.seaLion = st.seaLion || null;
       this.friends = st.friends || [];
+      this.hud.syncViewpoints(st.viewpoints);
+      if (st.me?.role === ROLES.TURTLE) this.beach.stampFriendTrails(this.friends);
+      else if (this.beach.trailLife || this.beach.trailOrigins.size) this.beach.clearTrails();
 
       if (st.me) {
-        const prevState = this.myActor?.state;
+        const previous = this.myActor;
         this.myActor = { ...this.myActor, ...st.me };
         this.myRole = st.me.role;
-        if (prevState !== this.myActor.state) this.hud.syncTouchVisibility();
+        const gull = this.myActor;
+        if (this.myRole === ROLES.SEAGULL && gull.diving && this.input.state.attack &&
+            this._stoopPending && !gull.entryDelay && !gull.grabCd && !gull.carrying) {
+          const surface = Math.max(getBeachHeight(gull.x, gull.z, this.layout),
+            getWaterHeight(gull.x, gull.z, this.renderTime, this.layout));
+          if (gull.y <= surface + 30) {
+            this._stoopPending = false;
+            this._emitGrabAttempt();
+          }
+        }
+        if (previous.role !== this.myRole) this.input.resetTouch?.();
+        if (previous.state !== this.myActor.state || previous.role !== this.myRole ||
+            previous.isSpectating !== this.myActor.isSpectating) this.hud.syncTouchVisibility();
       }
 
       if (st.slice) {
@@ -349,6 +374,8 @@ class BoilApp {
     this.socket.on('sense_pings', (payload) => handleSensePings(this, payload));
 
     this.socket.on('role_changed', ({ role, spawn }) => {
+      this.input.resetTouch?.();
+      this.beach.clearTrails();
       this.myRole = role;
       if (this.myActor) {
         this.myActor.role = role;
@@ -382,6 +409,10 @@ class BoilApp {
     if (this.myActor.role === ROLES.TURTLE && this.myActor.state === TURTLE_STATE.EGG) {
       this.sound.playEggCrack();
       this.sceneMgr.addShake(0.65);
+      // Optimistic local progress feedback so mobile taps over Wi-Fi feel instant!
+      this.myActor.eggProgress = Math.min(0.95, (this.myActor.eggProgress || 0) + 1 / BALANCE.HATCH_TAPS);
+      const fill = $('egg-bar-fill');
+      if (fill) fill.style.width = `${Math.round(this.myActor.eggProgress * 100)}%`;
       this.socket.emit('player_action', { type: 'hatch_tap' });
     } else if (
       this.myActor.role === ROLES.TURTLE &&
@@ -438,6 +469,12 @@ class BoilApp {
       }
       return;
     }
+    // While carrying struggling prey, LMB/primary ALWAYS triggers Grip Clamp / Thrash (even at high altitude)!
+    if (this.myActor.carrying) {
+      this._stoopPending = false;
+      this._emitGrabAttempt();
+      return;
+    }
     if (this.myActor.role === ROLES.SEAGULL) {
       const a = this._renderActor || this.myActor;
       const surfY = Math.max(
@@ -446,17 +483,17 @@ class BoilApp {
       );
       // High-altitude LMB hold stoops smoothly WITHOUT burning a miss; low-altitude click snatches right away!
       if (a.y > surfY + 46) {
-        this._gullStoopGrabbed = false;
+        this._stoopPending = true;
         return;
       }
-      this._gullStoopGrabbed = true;
+      this._stoopPending = false;
     }
     this._emitGrabAttempt();
   }
 
   _onAttackRelease() {
     if (this.screen !== 'playing' || !this.myActor) return;
-    if (this.myActor.role === ROLES.SEAGULL && !this._gullStoopGrabbed) {
+    if (this.myActor.role === ROLES.SEAGULL && this._stoopPending) {
       const a = this._renderActor || this.myActor;
       const surfY = Math.max(
         getBeachHeight(a.x, a.z, this.layout),
@@ -466,7 +503,7 @@ class BoilApp {
         this._emitGrabAttempt();
       }
     }
-    this._gullStoopGrabbed = false;
+    this._stoopPending = false;
   }
 
   _sendChirp(chirpId, loud) {
@@ -588,6 +625,11 @@ class BoilApp {
       this.renderTime += dt;
       const tNow = this.renderTime;
 
+      // Flight and swimming need continuous turning even with the right thumb on attack.
+      if ((this.myRole === ROLES.SEAGULL || this.myRole === ROLES.SHARK) &&
+          this.input.touchMove.active && !this.input.touchLook.active) {
+        this.input.yaw -= this.input.touchMove.x * dt * 2.15;
+      }
       const inp = this.input.sample(dt);
       this._inputSendTimer += dt;
       if (this._inputSendTimer >= 1 / 30) {
@@ -599,12 +641,28 @@ class BoilApp {
       this._stepClientPrediction(dt);
       const visActor = this._renderActor || this.myActor;
 
-      this.swarm.step(dt, tNow, this.layout, { resolveObstacles: true });
+      // Cap client-side swarm physics to fixed 30 Hz (matches server tick rate; saves 2-4x CPU on 60-144 Hz!)
+      this._swarmStepAccum = (this._swarmStepAccum || 0) + dt;
+      if (this._swarmStepAccum >= 1 / 30) {
+        const stepDt = Math.min(0.05, this._swarmStepAccum);
+        this._swarmStepAccum = 0;
+        this.swarm.step(stepDt, tNow, this.layout, { resolveObstacles: true });
+      }
       this.beach.update(tNow, dt, this.sunlineZ, this.activeLanterns, this.envSync);
       this.sceneMgr.setFogBoost(this.fogActive, dt);
 
       this._stepLocomotionEffects(visActor, dt, tNow);
 
+      // Keep the tagged mesh on the same server sample as its name.
+      for (const friend of this.friends) {
+        const id = friend.turtleId;
+        if (!Number.isInteger(id) || id < 0) continue;
+        this.swarm.x[id] = friend.x;
+        this.swarm.y[id] = friend.y;
+        this.swarm.z[id] = friend.z;
+        this.swarm.yaw[id] = friend.yaw;
+        this.swarm.state[id] = friend.state;
+      }
       this.swarmRenderer.syncFromSwarm(this.swarm, tNow, this.layout, this.myTurtleId);
       this.swarmRenderer.updateHeroTurtle(visActor, tNow, this.layout);
       this.eggSeq.update(visActor, visActor.eggProgress || 0, tNow);
@@ -647,19 +705,28 @@ class BoilApp {
       this.vfx.updateAmbient(tNow, dt, this.sceneMgr.camPos, wave, this.sceneMgr.underwaterBlend);
       this.vfx.update(dt);
 
+      const watched = visActor.isSpectating ? this.hud.watchedPlayer() : null;
+      const contact = this.beach.sandShader?.uniforms.uContact;
+      if (contact) {
+        const subject = watched || visActor;
+        if (subject.role === ROLES.TURTLE && !subject.dead && !subject.survived) {
+          contact.value.set(subject.x, subject.y, subject.z);
+        } else contact.value.y = -1000;
+      }
       const specTarget = this.friends[0] || allPreds[0] || visActor;
       this.sceneMgr.updateGameplayCamera({
         dt,
         time: tNow,
-        actor: visActor,
-        yaw: this.input.yaw,
-        pitch: this.input.pitch,
+        actor: watched || visActor,
+        yaw: watched?.yaw ?? this.input.yaw,
+        pitch: watched?.pitch ?? this.input.pitch,
         layout: this.layout,
         eggMode: visActor.role === ROLES.TURTLE && visActor.state === TURTLE_STATE.EGG,
-        spectating: visActor.isSpectating,
+        spectating: visActor.isSpectating && !watched,
         spectatorTarget: specTarget,
       });
 
+      this.hud.updateNameTags(this.sceneMgr.camera);
       this.hud.updateSoundRadar(dt);
       const threat01 = this._computeTurtleThreat(visActor, allPreds);
       this.hud.updateOverlay(threat01, tNow);
@@ -668,7 +735,8 @@ class BoilApp {
       this._stepAudioAndVoice(visActor, tNow, dt, wave);
     }
 
-    this.sceneMgr.render(sec);
+    this.beach.setDirectOutput(this.sceneMgr.quality === 'laptop');
+    this.sceneMgr.render(sec, dt);
     requestAnimationFrame((next) => this._loop(next));
   }
 
@@ -697,11 +765,11 @@ class BoilApp {
       }
       this._wasTurtleDiving = turtleDiving;
 
-      if (turtleMoving && this._trackTimer > 0.13) {
+      if (speed > 1 && turtleMoving && this._trackTimer > 0.13) {
         this._trackTimer = 0;
         this.beach.stampTurtleTrack(visActor.x, visActor.z, visActor.yaw, visActor.state === TURTLE_STATE.SPRINT);
       }
-      if ((turtleMoving || turtleSwimming) && this._kickTimer > (visActor.state === TURTLE_STATE.SPRINT ? 0.12 : 0.28)) {
+      if (speed > 1 && (turtleMoving || turtleSwimming) && this._kickTimer > (visActor.state === TURTLE_STATE.SPRINT ? 0.12 : 0.28)) {
         this._kickTimer = 0;
         this.vfx.spawnFlipperKick(visActor.x, visActor.y, visActor.z, visActor.yaw, visActor.state === TURTLE_STATE.SPRINT, turtleSwimming);
       }

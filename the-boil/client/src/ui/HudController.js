@@ -1,3 +1,4 @@
+import { Vector3 } from 'three';
 import { ACTS, BALANCE, ROLES, TURTLE_STATE, WORLD } from '@shared/constants.js';
 import { getBeachHeight, getWaterHeight } from '@shared/terrain.js';
 import { escapeHtml } from './LobbyController.js';
@@ -47,9 +48,73 @@ export class HudController {
     this._bannerTimer = 0;
     this._radarEntries = [];
     this._radarPool = [];
+    this.tags = new Map();
+    this.tagPoint = new Vector3();
+    this.viewpoints = [];
+  }
+
+  syncViewpoints(players = []) {
+    const picker = $('watch-player');
+    const selected = picker.value;
+    if (players.length !== this.viewpoints.length || players.some((p, i) => {
+      const prev = this.viewpoints[i];
+      return prev.id !== p.id || prev.name !== p.name || prev.role !== p.role;
+    })) {
+      picker.replaceChildren(new Option('Beach overview', ''));
+      for (const p of players) picker.add(new Option(p.name + ' · ' + p.role, p.id));
+      picker.value = players.some(p => p.id === selected) ? selected : '';
+    }
+    this.viewpoints = players;
+    picker.disabled = !players.length;
+  }
+
+  watchedPlayer() {
+    const id = $('watch-player').value;
+    const view = this.viewpoints.find(p => p.id === id);
+    if (!view) return null;
+    const actors = view.role === ROLES.TURTLE ? this.app.friends : this.app.remotePredators;
+    const actor = actors.find(p => p.id === id);
+    return actor && { ...actor, ...view };
+  }
+
+  updateNameTags(camera) {
+    const app = this.app;
+    const friends = app.myRole === ROLES.TURTLE ? app.friends : [];
+    for (const [id, el] of this.tags) {
+      if (!friends.some(f => f.id === id)) {
+        el.remove();
+        this.tags.delete(id);
+      }
+    }
+    camera.updateMatrixWorld();
+    const occupied = [];
+    for (const f of friends) {
+      if (!Number.isFinite(f.x)) continue;
+      let el = this.tags.get(f.id);
+      if (!el) {
+        el = document.createElement('span');
+        el.className = 'turtle-tag';
+        el.style.borderColor = 'hsl(' + f.trailHue + ', 90%, 65%)';
+        el.style.color = 'hsl(' + f.trailHue + ', 95%, 78%)';
+        $('turtle-tags').appendChild(el);
+        this.tags.set(f.id, el);
+      }
+      const point = this.tagPoint.set(f.x, f.y + 3.6, f.z).project(camera);
+      el.hidden = f.state === TURTLE_STATE.EGG || Math.abs(point.x) > 1 ||
+        Math.abs(point.y) > 1 || Math.abs(point.z) > 1;
+      if (el.hidden) continue;
+      if (el.textContent !== f.name) el.textContent = f.name;
+      const x = Math.max(56, Math.min(innerWidth - 56, (1 + point.x) * innerWidth / 2));
+      let y = (1 - point.y) * innerHeight / 2;
+      while (occupied.some(p => Math.abs(p.x - x) < 112 && Math.abs(p.y - y) < 22)) y -= 22;
+      occupied.push({ x, y });
+      el.style.transform = 'translate(' + x + 'px,' + y + 'px) translate(-50%, -100%)';
+    }
   }
 
   resetForMatch() {
+    this.syncViewpoints();
+    $('spectator-bar').classList.add('hidden');
     this._radarEntries = [];
     this._bannerTimer = 0;
     this._captionTimer = 0;
@@ -75,7 +140,8 @@ export class HudController {
       app.screen === 'playing' &&
       app.input.isTouchDevice &&
       !app.myActor?.isSpectating &&
-      app.myActor?.state !== TURTLE_STATE.EGG;
+      !(app.myRole === ROLES.TURTLE && app.myActor?.state === TURTLE_STATE.EGG);
+    if (!showTouch) app.input.resetTouch?.();
     $('touch-controls').classList.toggle('hidden', !showTouch);
     this._syncTouchRoleButtons();
   }
@@ -95,20 +161,30 @@ export class HudController {
         role === ROLES.SEAGULL ? 'SCREECH' : role === ROLES.CRAB ? 'BURROW' : role === ROLES.SHARK ? 'SENSE' : 'EARS';
       tuckBtn.classList.add('hidden');
       primBtn.innerHTML = role === ROLES.SEAGULL ? 'DIVE<br />GRAB' : role === ROLES.SHARK ? 'LUNGE' : 'GRAB';
-      diveBtn.innerHTML = role === ROLES.SEAGULL ? 'CLIMB' : role === ROLES.SHARK ? 'SUB-<br />MERGE' : 'SPRINT';
-      intBtn.innerHTML = role === ROLES.RACCOON ? 'USE' : 'SWAP';
+      diveBtn.innerHTML = role === ROLES.SEAGULL ? 'CLIMB' : role === ROLES.SHARK ? 'DIVE' : 'SPRINT';
+      intBtn.textContent = role === ROLES.RACCOON ? 'USE' : 'SWAP';
+      intBtn.classList.toggle('hidden', role !== ROLES.RACCOON && !this.app.myActor?.surfSwapReady);
     } else {
       blendBtn.innerHTML = 'CAMO';
       tuckBtn.classList.remove('hidden');
       primBtn.innerHTML = 'SPRINT';
       diveBtn.innerHTML = 'DIVE';
+      intBtn.classList.remove('hidden');
       intBtn.innerHTML = 'FLIP';
     }
   }
 
   showBanner(text, duration = 4.0) {
     const el = $('director-banner');
-    el.textContent = text;
+    const tips = {
+      turtle: 'Move left thumb. Sprint near two turtles to save stamina.',
+      seagull: 'Hold Dive Grab to auto-snatch. Climb to line up another pass.',
+      crab: 'Burrow to sense footsteps. Wait for a longer lunge.',
+      raccoon: 'Listen for movement. Flush cover for a speed boost.',
+      shark: 'Sense nearby swimmers. Hold Dive and lunge to catch divers.',
+    };
+    el.textContent = this.app.input.isTouchDevice && text.startsWith('ACT I · THE BOIL —')
+      ? tips[this.app.myRole] ?? text : text;
     el.classList.remove('hidden');
     this._bannerTimer = duration;
   }
@@ -116,7 +192,10 @@ export class HudController {
   showCaption(text) {
     if (!this.showSoundRadar) return;
     const el = $('captions-box');
-    el.textContent = text;
+    el.textContent = this.app.input.isTouchDevice
+      ? text.replace(/HOLD SPACE/gi, 'Hold Dive').replace(/PRESS C/gi, 'Tap Tuck')
+        .replace(/Mash SPACE/gi, 'Tap repeatedly').replace(/HOLD LMB/gi, 'Hold Dive Grab')
+      : text;
     el.classList.remove('hidden');
     this._captionTimer = 2.6;
   }
@@ -142,7 +221,7 @@ export class HudController {
         ? 'W/S Move · A/D Steer · Q/E Orbit · Shift Sprint · F Camo · C Tuck · Space Dive · H Hide'
         : 'WASD Move · Mouse Look · Shift Sprint · F Camo · C Tuck · E Flip · Space Dive · H Hide';
     } else if (app.myRole === ROLES.SEAGULL) {
-      el.textContent = `WASD Glide · Space Climb · Hold LMB Stoop / Release Snatch · ${abKey} Screech · H Hide`;
+      el.textContent = `WASD Glide · Space Climb · Hold LMB Dive & Snatch · ${abKey} Screech · H Hide`;
     } else if (app.myRole === ROLES.CRAB) {
       el.textContent = `WASD Scuttle (Fast Sideways) · LMB Lunge · ${abKey} Burrow · ${intKey} Swap Shark`;
     } else if (app.myRole === ROLES.RACCOON) {
@@ -224,6 +303,7 @@ export class HudController {
     if (inEgg) $('egg-bar-fill').style.width = `${Math.round((a.eggProgress || 0) * 100)}%`;
 
     if (a.role === ROLES.TURTLE) {
+      $('stamina-label').textContent = a.drafting ? 'PACK · −30% COST' : 'STAMINA';
       $('bar-stamina').style.width = `${a.stamina}%`;
       $('bar-stamina').classList.toggle('exhausted', Boolean(a.sprintExhausted));
       $('bar-hydration').style.width = `${a.hydration}%`;
@@ -239,6 +319,7 @@ export class HudController {
 
     this._updateContextPrompt(a);
 
+    if (a.isSpectating && document.pointerLockElement) document.exitPointerLock?.();
     $('spectator-bar').classList.toggle('hidden', !a.isSpectating);
     if (a.isSpectating) {
       $('spectator-label').textContent = a.survived
@@ -249,6 +330,23 @@ export class HudController {
 
   _updatePredatorMeters(a) {
     const app = this.app;
+    if (app.input.isTouchDevice) {
+      const ability = $('tbtn-blend');
+      const primary = $('tbtn-primary');
+      const swap = $('tbtn-interact');
+      swap.classList.toggle('hidden', a.role !== ROLES.RACCOON && !a.surfSwapReady);
+      const action = a.surfSwapReady && !findNearestRaccoonInteractable(a, app.layout, app.envSync) ? 'SWAP' : 'USE';
+      if (swap.textContent !== action) swap.textContent = action;
+      const names = { seagull: 'SCREECH', crab: a.burrowed ? 'EMERGE' : 'BURROW', shark: 'SENSE', raccoon: 'LISTEN' };
+      const label = a.abilityCd > 0 ? a.abilityCd.toFixed(1) + 's' : names[a.role];
+      if (ability.textContent !== label) ability.textContent = label;
+      ability.classList.toggle('cooldown', a.abilityCd > 0);
+      const primLabel = a.carrying
+        ? 'CLAMP'
+        : a.role === ROLES.SEAGULL ? 'DIVE<br />GRAB' : a.role === ROLES.SHARK ? 'LUNGE' : 'GRAB';
+      if (primary.innerHTML !== primLabel) primary.innerHTML = primLabel;
+      primary.classList.toggle('cooldown', !a.carrying && (a.grabCd > 0 || a.eatLock > 0 || a.stuffed > 0));
+    }
     const isSoloPred = (a.soloTarget || 0) > 0;
     $('row-pred-belly')?.classList.toggle('hidden', isSoloPred);
     $('row-pred-quota')?.classList.toggle('hidden', !isSoloPred);
@@ -280,7 +378,7 @@ export class HudController {
         gaugeBar.classList.toggle('exhausted', !inZone && a.wetFeathers > 0);
       } else if (a.role === ROLES.SHARK) {
         gaugeRow.classList.remove('hidden');
-        gaugeLbl.textContent = a.submerged ? 'SUBMERGED STALK · BREACH READY' : 'SURFACE CRUISE · [SPACE] DIVE';
+        gaugeLbl.textContent = a.breaching ? 'BREACH' : a.submerged ? 'SUBMERGED STALK · BREACH READY' : app.input.isTouchDevice ? 'SURFACE · HOLD DIVE' : 'SURFACE CRUISE · [SPACE] DIVE';
         gaugeBar.style.width = a.submerged ? '100%' : '45%';
         gaugeBar.classList.toggle('sky', Boolean(a.submerged));
         gaugeBar.classList.toggle('teal', !a.submerged);
@@ -297,25 +395,45 @@ export class HudController {
           : a.wetFeathers > 0
             ? `WET FEATHERS (${a.wetFeathers}s)`
             : a.carrying
-              ? `CARRYING PREY (${(a.carryTimer || 0).toFixed(1)}s)`
+              ? `CARRYING PREY (${(a.carryTimer || 0).toFixed(1)}s · ${Math.round((a.preyStruggle || 0) * 100)}% STRUGGLE)`
               : a.eatLock > 0
                 ? `CHEWING (${a.eatLock}s)`
                 : a.grabCd > 0
                   ? `LUNGE ${a.grabCd.toFixed(1)}s`
                   : a.burrowed
-                    ? 'BURROWED · SEISMIC SENSE ON'
+                    ? (a.ambushReady ? 'AMBUSH READY · GRAB' : 'CHARGING AMBUSH')
                     : a.abilityCd > 0
                       ? `ABILITY ${a.abilityCd}s`
                       : 'READY TO HUNT';
-    $('hud-pred-status').textContent = status;
+    $('hud-pred-status').textContent = a.chase > 0 ? 'CHASE +30% · ' + a.chase.toFixed(1) + 's' : status;
   }
 
   _updateContextPrompt(a) {
     const app = this.app;
     const ctxEl = $('context-prompt');
     let prompt = '';
+    const roleNames = {
+      seagull: 'LAUGHING GULL',
+      crab: 'GHOST CRAB',
+      raccoon: 'COASTAL RACCOON',
+      shark: 'BLACKTIP SHARK',
+    };
     if (a.state === TURTLE_STATE.CARRIED) {
-      prompt = `GRABBED! MASH [SPACE] TO WRIGGLE FREE (${Math.round((a.carryStruggle || 0) * 100)}%)`;
+      const pct = Math.round((a.carryStruggle || 0) * 100);
+      const predLabel = roleNames[a.carryByRole] || 'PREDATOR';
+      prompt = `GRABBED BY ${predLabel}! MASH [SPACE] TO BREAK FREE (${pct}%)`;
+    } else if (a.role !== ROLES.TURTLE && a.carrying) {
+      const t = (a.carryTimer || 0).toFixed(1);
+      const pct = Math.round((a.preyStruggle || 0) * 100);
+      if (a.role === ROLES.SEAGULL) {
+        prompt = `CARRYING PREY (${t}s · STRUGGLE ${pct}%) — [LMB] CLAMP · [SPACE] CLIMB HIGH!`;
+      } else if (a.role === ROLES.CRAB) {
+        prompt = `CARRYING PREY (${t}s · STRUGGLE ${pct}%) — [LMB] CRUSH · DRAG TO BURROW!`;
+      } else if (a.role === ROLES.SHARK) {
+        prompt = `CARRYING PREY (${t}s · STRUGGLE ${pct}%) — [LMB] THRASH · HOLD [SPACE] DEEP DRAG!`;
+      } else {
+        prompt = `CARRYING PREY (${t}s · STRUGGLE ${pct}%) — [LMB] PIN BITE TO STOP ESCAPE!`;
+      }
     } else if (a.state === TURTLE_STATE.FLIPPED) {
       prompt = `FLIPPED! TAP [A/D] OR [SPACE] TO RIGHT YOURSELF (${Math.round((a.selfRightProg || 0) * 100)}%)`;
     } else if (a.role === ROLES.RACCOON) {
@@ -335,8 +453,37 @@ export class HudController {
     } else if (a.role === ROLES.TURTLE && a.z > 165 && !a.dead && !a.survived) {
       prompt = 'SWIM TO THE SARGASSUM KELP RAFT · HOLD [SPACE] TO DIVE UNDER BREAKERS';
     } else if (a.role === ROLES.TURTLE && !a.dead) {
+      const nearCarried = app.friends.some(
+        (f) => f.state === TURTLE_STATE.CARRIED && Math.hypot(f.x - a.x, f.z - a.z) < 42
+      );
       const nearFlip = app.friends.some((f) => f.flipped && Math.hypot(f.x - a.x, f.z - a.z) < 42);
-      if (nearFlip) prompt = '[E] FLIP YOUR FRIEND UPRIGHT!';
+      if (nearCarried) prompt = '[E] HELP FREE YOUR CARRIED FRIEND!';
+      else if (nearFlip) prompt = '[E] FLIP YOUR FRIEND UPRIGHT!';
+    }
+    if (app.input.isTouchDevice) {
+      if (a.state === TURTLE_STATE.CARRIED) {
+        const pct = Math.round((a.carryStruggle || 0) * 100);
+        const predLabel = roleNames[a.carryByRole] || 'PREDATOR';
+        prompt = `GRABBED BY ${predLabel}! Tap fast to break free (${pct}%)`;
+      } else if (a.role !== ROLES.TURTLE && a.carrying) {
+        const pct = Math.round((a.preyStruggle || 0) * 100);
+        prompt =
+          a.role === ROLES.SEAGULL
+            ? `Tap CLAMP · Hold CLIMB to stop escape (${pct}%)`
+            : a.role === ROLES.CRAB
+              ? `Tap CLAMP · Drag prey to a burrow (${pct}%)`
+              : a.role === ROLES.SHARK
+                ? `Tap CLAMP · Hold DIVE for deep drag (${pct}%)`
+                : `Tap CLAMP to pin struggling prey (${pct}%)`;
+      } else if (a.state === TURTLE_STATE.FLIPPED) prompt = 'Tap repeatedly to flip over';
+      else if (prompt.includes('[W]')) prompt = 'Drag up on the left to sprint out of the nest';
+      else if (prompt.includes('[SPACE]')) prompt = 'Hold Dive to swim under waves';
+      else if (prompt.includes('[E]')) {
+        const action = $('tbtn-interact').textContent;
+        prompt = a.surfSwapReady && prompt.includes('SHARK')
+          ? 'Tap ' + action + ' to become a reef shark'
+          : prompt.replace('[E]', action + ' ·');
+      }
     }
     ctxEl.textContent = prompt;
     ctxEl.classList.toggle('hidden', !prompt);

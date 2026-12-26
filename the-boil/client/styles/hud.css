@@ -445,3 +445,42 @@ kbd {
     max-width: 100%;
   }
 }
+
+#turtle-tags {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: -1;
+}
+.turtle-tag {
+  position: absolute;
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 600 12px/18px var(--font-sans);
+  color: #e1fff6;
+  padding: 1px 7px;
+  border-radius: 6px;
+  background: #071a21c9;
+  border-bottom: 1px solid #77ceba;
+}
+.hud:has(.spectator-bar:not(.hidden)) :is(.hud-bottom-left, .hud-controls-legend, .context-prompt, .director-banner) {
+  display: none;
+}
+.spectator-bar {
+  top: auto;
+  bottom: max(10px, env(safe-area-inset-bottom));
+  width: max-content;
+  max-width: 95vw;
+  flex-wrap: wrap;
+  justify-content: center;
+  border-radius: 14px;
+  gap: 6px;
+}
+#watch-player { max-width: min(225px, 80vw); min-height: 42px; }
+@media (max-width: 840px) {
+  #spectator-label { display: none; }
+  .spectator-bar .btn { padding: 8px; min-height: 42px; }
+}

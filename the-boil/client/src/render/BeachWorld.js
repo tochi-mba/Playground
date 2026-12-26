@@ -32,19 +32,47 @@ export class BeachWorld {
     this.lanternCones = [];
     this.sargassumItems = [];
 
-    // High-res 1024x1024 dynamic sand track canvas stamped by player & nearby swarm flippers!
+    const isTouch =
+      typeof window !== 'undefined' &&
+      ('ontouchstart' in window || (typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0));
+    // Dynamic sand track canvas (512 on touch for 4x faster uploads, 1024 on desktop) with mipmaps disabled!
+    this._trackSize = isTouch ? 512 : 1024;
     this.trackCanvas = document.createElement('canvas');
-    this.trackCanvas.width = 1024;
-    this.trackCanvas.height = 1024;
+    this.trackCanvas.width = this._trackSize;
+    this.trackCanvas.height = this._trackSize;
     this.trackCtx = this.trackCanvas.getContext('2d');
     this.trackCtx.fillStyle = '#808080';
-    this.trackCtx.fillRect(0, 0, 1024, 1024);
+    this.trackCtx.fillRect(0, 0, this._trackSize, this._trackSize);
     this.trackTex = new THREE.CanvasTexture(this.trackCanvas);
+    this.trackTex.flipY = false;
+    this.trackTex.generateMipmaps = false;
+    this.trackTex.minFilter = THREE.LinearFilter;
+    this.trackTex.magFilter = THREE.LinearFilter;
     this.trackTex.wrapS = THREE.ClampToEdgeWrapping;
     this.trackTex.wrapT = THREE.ClampToEdgeWrapping;
     this.trackTex.colorSpace = THREE.NoColorSpace;
+    this.trailCtx = this.trackCanvas.cloneNode().getContext('2d');
+    this.trailTex = new THREE.CanvasTexture(this.trailCtx.canvas);
+    this.trailTex.flipY = false;
+    this.trailTex.generateMipmaps = false;
+    this.trailTex.minFilter = THREE.LinearFilter;
+    this.trailTex.magFilter = THREE.LinearFilter;
+    this.trailTex.colorSpace = THREE.SRGBColorSpace;
+    this.trailOrigins = new Map();
+    this.trailLife = 0;
+    this._trackDirty = false;
+    this._trailDirty = false;
+    this._trackFlushAccum = 0;
     this._trackWashAccum = 0;
     this._swarmTrackCursor = 0;
+    this._directOutput = false;
+  }
+
+  setDirectOutput(direct) {
+    this._directOutput = Boolean(direct);
+    if (this.waterMat?.uniforms?.uDirectOutput) {
+      this.waterMat.uniforms.uDirectOutput.value = this._directOutput ? 1.0 : 0.0;
+    }
   }
 
   setAssets(assets) {
@@ -57,6 +85,9 @@ export class BeachWorld {
   build(layout, biomeId = 'florida_moonlight') {
     while (this.group.children.length > 0) {
       const child = this.group.children.pop();
+      child.traverse?.((node) => {
+        if (node.geometry && node.geometry.dispose) node.geometry.dispose();
+      });
       this.group.remove(child);
     }
     this.seaweedMeshes = [];
@@ -74,17 +105,19 @@ export class BeachWorld {
     this.biome = BIOMES[biomeId] || BIOMES.florida_moonlight;
 
     this.trackCtx.fillStyle = '#808080';
-    this.trackCtx.fillRect(0, 0, 1024, 1024);
+    this.trackCtx.fillRect(0, 0, this._trackSize, this._trackSize);
     this.trackTex.needsUpdate = true;
+    this._trackDirty = false;
 
+    this.clearTrails();
     this._buildTerrainMesh();
     this._buildOceanSurf();
     buildBeachProps(this);
   }
 
   _buildTerrainMesh() {
-    const segX = 160;
-    const segZ = 172;
+    const segX = 192;
+    const segZ = 216;
     const w = WORLD.MAX_X - WORLD.MIN_X + 560;
     const d = WORLD.MAX_Z - WORLD.MIN_Z + 740;
     const geo = new THREE.PlaneGeometry(w, d, segX, segZ);
@@ -93,11 +126,21 @@ export class BeachWorld {
     const pos = geo.attributes.position;
     const aoArr = new Float32Array(pos.count);
     for (let i = 0; i < pos.count; i++) {
-      const wx = pos.getX(i);
-      const wz = pos.getZ(i) + 300;
+      // Stretch only the outer rows into distant dunes, keeping the playfield dense.
+      const x = pos.getX(i);
+      const z = pos.getZ(i) + 300;
+      const side = Math.max(0, (Math.abs(x) - 760) / 220);
+      const inland = Math.max(0, (-z - 515) / 85);
+      const wx = x + Math.sign(x) * side * side * 1300;
+      const wz = z - inland * inland * 1350;
+      pos.setX(i, wx);
       pos.setZ(i, wz);
       const y = getBeachHeight(wx, wz, this.layout);
-      pos.setY(i, y);
+      const ridge = Math.max(side, inland) * THREE.MathUtils.smoothstep(200 - wz, 0, 280);
+      const relief = this.biome.id === 'galapagos_dusk' ? 245 : 98;
+      const dunes = 0.62 + 0.23 * Math.sin(wx * 0.012 + wz * 0.007)
+        + 0.13 * Math.cos(wx * 0.021 - wz * 0.015) + 0.06 * Math.sin(wx * 0.047);
+      pos.setY(i, y + ridge * relief * dunes);
 
       // Bake gentle geometric cavity AO inside footprint craters, nests & burrows!
       const hAvg =
@@ -138,6 +181,8 @@ export class BeachWorld {
       uWetColor: { value: new THREE.Color(this.biome.sandWet) },
       uMoonColor: { value: new THREE.Color(this.biome.moonColor) },
       uTracks: { value: this.trackTex },
+      uTrails: { value: this.trailTex },
+      uContact: { value: new THREE.Vector3(0, -1000, 0) },
       uHasSandMaps: { value: sandAlbedo ? 1.0 : 0.0 },
     };
 
@@ -181,6 +226,8 @@ export class BeachWorld {
           uniform vec3 uWetColor;
           uniform vec3 uMoonColor;
           uniform sampler2D uTracks;
+          uniform sampler2D uTrails;
+          uniform vec3 uContact;
           uniform float uHasSandMaps;
           varying vec3 vSandWorldPos;
           varying float vCavity;
@@ -227,15 +274,27 @@ export class BeachWorld {
 
           // Sample crisp 1024x1024 flipper track indentation + subtle raised rim darkening
           vec2 tUv = clamp(vTrackUv, 0.001, 0.999);
-          float trackC = texture2D(uTracks, tUv).r;
+          vec3 marks = texture2D(uTracks, tUv).rgb;
+          float trackC = marks.r;
           float trackIndent = (trackC - 0.5) * 1.8;
 
-          // Rich coastal sand albedo: powdery warm dry sand -> deep damp mirror-wet sand
+          // Rich coastal sand albedo: powdery warm dry sand -> deep damp mirror-wet sand + capillary wet meniscus!
           vec3 biomeTint = mix(uDryColor, uWetColor, wetness);
+          float meniscusBand = exp(-pow((vSandWorldPos.z - wetEdge) / 9.5, 2.0)) * (1.0 - submerged);
+          biomeTint *= (1.0 - meniscusBand * 0.22);
           // Macro dune mineral patches (organic subtle tone shifts across beach)
           float macroVar = 0.91 + 0.18 * sandNoise(vSandWorldPos.xz * 0.0085);
           vec3 sandAlbedo = biomeTint * sandTex * macroVar * vCavity;
           sandAlbedo *= (1.0 - abs(trackIndent) * 0.24);
+          vec3 offset = vSandWorldPos - uContact;
+          float contact = exp(-dot(offset, offset) * 0.48);
+          sandAlbedo *= 1.0 - contact * 0.68;
+          float nearFade = 1.0 - smoothstep(16.0, 65.0, distance(cameraPosition, vSandWorldPos));
+          float grit = nearFade > 0.01 ? sandNoise(vSandWorldPos.xz * 6.5) : 0.5;
+          sandAlbedo *= 1.0 + nearFade * (grit - 0.5) * 0.36;
+          // Grayscale prints leave red and green equal. Blood uses the difference.
+          float blood = smoothstep(0.015, 0.45, marks.r - marks.g);
+          sandAlbedo = mix(sandAlbedo, vec3(0.20, 0.008, 0.004) * sandTex, blood * 0.96);
 
           // Vivid dual-layer refractive underwater caustic filaments dancing across submerged seafloor sand!
           if (vSandWorldPos.z > uSwashZ + 4.0) {
@@ -260,6 +319,8 @@ export class BeachWorld {
             sandAlbedo = mix(sandAlbedo, sandAlbedo * vec3(1.24, 0.88, 0.60) + vec3(0.05, 0.02, 0.0), heat * 0.52);
           }
 
+          vec4 trail = texture2D(uTrails, tUv);
+          sandAlbedo = mix(sandAlbedo, trail.rgb * (0.8 + grit * 0.4), trail.a * 0.88);
           diffuseColor.rgb *= sandAlbedo;
           `
         )
@@ -298,12 +359,14 @@ export class BeachWorld {
             // Smooth out micro-grains slightly under wet capillary water film
             float grainScale = mix(1.05, 0.28, wetness);
             vec2 nComb = (n1.xy * 0.72 + n2.xy * 0.42) * grainScale;
-            // Add flipper track Sobel normal gradient!
-            float tL = texture2D(uTracks, clamp(vTrackUv + vec2(-0.0014, 0.0), 0.001, 0.999)).r;
-            float tR = texture2D(uTracks, clamp(vTrackUv + vec2(0.0014, 0.0), 0.001, 0.999)).r;
-            float tD = texture2D(uTracks, clamp(vTrackUv + vec2(0.0, -0.0014), 0.001, 0.999)).r;
-            float tU = texture2D(uTracks, clamp(vTrackUv + vec2(0.0, 0.0014), 0.001, 0.999)).r;
-            nComb += vec2(tL - tR, tD - tU) * 3.8;
+            // Add flipper track Sobel normal gradient ONLY where a track exists (skips 4 texture reads on ~95% of sand!)
+            if (abs(trackC - 0.5) > 0.008) {
+              float tL = texture2D(uTracks, clamp(vTrackUv + vec2(-0.0014, 0.0), 0.001, 0.999)).r;
+              float tR = texture2D(uTracks, clamp(vTrackUv + vec2(0.0014, 0.0), 0.001, 0.999)).r;
+              float tD = texture2D(uTracks, clamp(vTrackUv + vec2(0.0, -0.0014), 0.001, 0.999)).r;
+              float tU = texture2D(uTracks, clamp(vTrackUv + vec2(0.0, 0.0014), 0.001, 0.999)).r;
+              nComb += vec2(tL - tR, tD - tU) * 3.8;
+            }
             // Perturb view-space normal cleanly along world XZ tangent basis
             vec3 wTanX = normalize((viewMatrix * vec4(1.0, 0.0, 0.0, 0.0)).xyz);
             vec3 wTanZ = normalize((viewMatrix * vec4(0.0, 0.0, 1.0, 0.0)).xyz);
@@ -347,6 +410,7 @@ export class BeachWorld {
         uFogDensity: { value: this.biome.fogDensity },
         uFoamMap: { value: foamTex },
         uHasFoamMap: { value: foamTex ? 1.0 : 0.0 },
+        uDirectOutput: { value: this._directOutput ? 1.0 : 0.0 },
       },
       vertexShader: /* glsl */ `
         uniform float uTime;
@@ -438,6 +502,7 @@ export class BeachWorld {
         uniform float uFogDensity;
         uniform sampler2D uFoamMap;
         uniform float uHasFoamMap;
+        uniform float uDirectOutput;
 
         varying vec3 vWorldPos;
         varying vec3 vNormal;
@@ -473,7 +538,14 @@ export class BeachWorld {
           vec2 capUv2 = vWorldPos.xz * 0.175 + vec2(-uTime * 0.22, -uTime * 0.18);
           float cnx = (noise(capUv1) - 0.5) * 0.20 + (noise(capUv2) - 0.5) * 0.13;
           float cnz = (noise(capUv1 + 17.3) - 0.5) * 0.22 + (noise(capUv2 + 9.1) - 0.5) * 0.14;
-          vec3 N = normalize(vNormal + vec3(cnx, 0.0, cnz));
+          // Crosswind ripples break up the specular reflection close to the camera (guarded beyond 250u!).
+          float detail = 1.0 - smoothstep(40.0, 250.0, distance(cameraPosition, vWorldPos));
+          vec2 ripple = vec2(0.0);
+          if (detail > 0.01) {
+            vec2 wind = vWorldPos.xz * vec2(0.44, 1.27) + vec2(-0.38, 0.92) * uTime;
+            ripple = vec2(noise(wind), noise(wind.yx + 7.1)) - 0.5;
+          }
+          vec3 N = normalize(vNormal + vec3(cnx, 0.0, cnz) + ripple.xxy * vec3(0.12, 0.0, 0.18) * detail);
 
           vec3 V = normalize(cameraPosition - vWorldPos);
           vec3 L = normalize(uMoonDir);
@@ -505,8 +577,10 @@ export class BeachWorld {
             uwCol = mix(uwCol, vec3(0.024, 0.157, 0.220), clamp(uwFog, 0.0, 1.0));
 
             gl_FragColor = vec4(uwCol, 0.94);
-            #include <tonemapping_fragment>
-            #include <colorspace_fragment>
+            if (uDirectOutput > 0.5) {
+              #include <tonemapping_fragment>
+              #include <colorspace_fragment>
+            }
             return;
           }
 
@@ -544,9 +618,10 @@ export class BeachWorld {
           // Thin sparkling foam meniscus bead right at the leading edge of swash
           float meniscus = exp(-pow((dEdge - 2.5) / 5.5, 2.0)) * (0.58 + foamWeb * 0.42);
           // Trailing lacy foam behind the swash & heavy churning whitewater on the breaking crest
-          float swashTrail = smoothstep(42.0, 3.0, dEdge) * smoothstep(-1.0, 4.0, dEdge) * foamWeb * 0.62;
+          float swashTrail = (1.0 - smoothstep(3.0, 42.0, dEdge)) * smoothstep(-1.0, 4.0, dEdge) * foamWeb * 0.62;
           float breakFoam = exp(-pow((vWorldPos.z - uBreakZ) / 20.0, 2.0)) * (0.38 + foamWeb * 0.72);
-          float totalFoam = clamp(meniscus + swashTrail + breakFoam, 0.0, 1.0);
+          float spindrift = smoothstep(0.54, 0.94, vCrest) * smoothstep(0.42, 0.78, foamWeb);
+          float totalFoam = clamp(meniscus + swashTrail + breakFoam + spindrift * 0.6, 0.0, 1.0);
 
           vec3 foamLit = uFoamColor * (0.68 + 0.35 * max(dot(N, L), 0.0));
           vec3 col = mix(waterCol, foamLit, totalFoam);
@@ -563,8 +638,10 @@ export class BeachWorld {
           col = mix(col, uFogColor, clamp(fogFactor, 0.0, 1.0));
 
           gl_FragColor = vec4(col, alpha);
-          #include <tonemapping_fragment>
-          #include <colorspace_fragment>
+          if (uDirectOutput > 0.5) {
+            #include <tonemapping_fragment>
+            #include <colorspace_fragment>
+          }
         }
       `,
     });
@@ -573,28 +650,102 @@ export class BeachWorld {
     this.group.add(this.waterMesh);
   }
 
+  clearTrails() {
+    this.trailOrigins.clear();
+    this.trailLife = 0;
+    this.trailCtx.clearRect(0, 0, this._trackSize, this._trackSize);
+    this.trailTex.needsUpdate = true;
+    this._trailDirty = false;
+  }
+
+  stampFriendTrails(friends) {
+    const ctx = this.trailCtx;
+    for (const id of this.trailOrigins.keys()) {
+      if (!friends.some(f => f.id === id)) this.trailOrigins.delete(id);
+    }
+    for (const f of friends) {
+      const previous = this.trailOrigins.get(f.id);
+      if (![TURTLE_STATE.CRAWL, TURTLE_STATE.SPRINT, TURTLE_STATE.CLIMB].includes(f.state)) {
+        this.trailOrigins.delete(f.id);
+        continue;
+      }
+      const distance = previous ? Math.hypot(f.x - previous.x, f.z - previous.z) : Infinity;
+      if (distance < 2.8) continue;
+      this.trailOrigins.set(f.id, f);
+      if (distance > 24) continue;
+      const S = this._trackSize;
+      const sc = S / 1024;
+      const steps = Math.floor(distance / 2.8);
+      ctx.save();
+      ctx.fillStyle = 'hsl(' + f.trailHue + ', 94%, 61%)';
+      for (let i = 1; i <= steps; i++) {
+        const x = previous.x + (f.x - previous.x) * i / steps;
+        const z = previous.z + (f.z - previous.z) * i / steps;
+        ctx.save();
+        ctx.translate(((x - WORLD.MIN_X) * S) / (WORLD.MAX_X - WORLD.MIN_X),
+          ((z - WORLD.MIN_Z) * S) / (WORLD.MAX_Z - WORLD.MIN_Z));
+        ctx.rotate(-f.yaw);
+        for (const side of [-1, 1]) {
+          ctx.beginPath();
+          ctx.ellipse(1.6 * side * sc, 0, 1.45 * sc, 0.75 * sc, side * 0.53, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+      ctx.restore();
+      this.trailLife = 14;
+      this._trailDirty = true;
+    }
+  }
+
+  stampBlood(x, z) {
+    const S = this._trackSize;
+    const sc = S / 1024;
+    const ctx = this.trackCtx;
+    const u = ((x - WORLD.MIN_X) / (WORLD.MAX_X - WORLD.MIN_X)) * S;
+    const v = ((z - WORLD.MIN_Z) / (WORLD.MAX_Z - WORLD.MIN_Z)) * S;
+    ctx.save();
+    ctx.translate(u, v);
+    ctx.rotate(Math.random() * Math.PI * 2);
+    ctx.fillStyle = 'rgba(128, 0, 0, .86)';
+    for (let i = 0; i < 24; i++) {
+      const distance = Math.random() ** 2 * 9 * sc;
+      const angle = Math.random() * Math.PI * 2;
+      const r = (0.4 + 1.6 * Math.exp(-distance * 0.6 / sc)) * sc;
+      ctx.beginPath();
+      ctx.ellipse(Math.cos(angle) * distance, Math.sin(angle) * distance * 0.65, r * 1.35, r, angle, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+    this._trackDirty = true;
+  }
+
   stampTurtleTrack(x, z, yaw, sprint = false, flush = true) {
-    const u = ((x - WORLD.MIN_X) / (WORLD.MAX_X - WORLD.MIN_X)) * 1024;
-    const v = ((z - WORLD.MIN_Z) / (WORLD.MAX_Z - WORLD.MIN_Z)) * 1024;
-    if (u < 2 || u > 1022 || v < 2 || v > 1022) return;
+    const S = this._trackSize;
+    const sc = S / 1024;
+    const u = ((x - WORLD.MIN_X) / (WORLD.MAX_X - WORLD.MIN_X)) * S;
+    const v = ((z - WORLD.MIN_Z) / (WORLD.MAX_Z - WORLD.MIN_Z)) * S;
+    if (u < 2 || u > S - 2 || v < 2 || v > S - 2) return;
     const ctx = this.trackCtx;
     ctx.save();
     ctx.translate(u, v);
     ctx.rotate(-yaw);
     // Authentic V-shaped hatchling chevron flipper marks + subtle central tail drag!
     ctx.fillStyle = sprint ? 'rgba(52,52,52,0.58)' : 'rgba(78,78,78,0.42)';
-    ctx.fillRect(-3.6, -0.9, 2.6, 1.3);
-    ctx.fillRect(1.0, -0.9, 2.6, 1.3);
+    ctx.fillRect(-3.6 * sc, -0.9 * sc, 2.6 * sc, 1.3 * sc);
+    ctx.fillRect(1.0 * sc, -0.9 * sc, 2.6 * sc, 1.3 * sc);
     ctx.fillStyle = 'rgba(105,105,105,0.28)';
-    ctx.fillRect(-0.4, -1.6, 0.8, 2.6);
+    ctx.fillRect(-0.4 * sc, -1.6 * sc, 0.8 * sc, 2.6 * sc);
     ctx.restore();
-    if (flush) this.trackTex.needsUpdate = true;
+    if (flush) this._trackDirty = true;
   }
 
   stampPredatorTrack(x, z, yaw, role) {
-    const u = ((x - WORLD.MIN_X) / (WORLD.MAX_X - WORLD.MIN_X)) * 1024;
-    const v = ((z - WORLD.MIN_Z) / (WORLD.MAX_Z - WORLD.MIN_Z)) * 1024;
-    if (u < 4 || u > 1020 || v < 4 || v > 1020) return;
+    const S = this._trackSize;
+    const sc = S / 1024;
+    const u = ((x - WORLD.MIN_X) / (WORLD.MAX_X - WORLD.MIN_X)) * S;
+    const v = ((z - WORLD.MIN_Z) / (WORLD.MAX_Z - WORLD.MIN_Z)) * S;
+    if (u < 4 || u > S - 4 || v < 4 || v > S - 4) return;
     const ctx = this.trackCtx;
     ctx.save();
     ctx.translate(u, v);
@@ -602,25 +753,26 @@ export class BeachWorld {
     if (role === 'crab') {
       ctx.fillStyle = 'rgba(62,62,62,0.48)';
       for (let k = -1; k <= 1; k++) {
-        ctx.fillRect(-5.2, k * 1.4, 1.3, 1.0);
-        ctx.fillRect(3.9, k * 1.4, 1.3, 1.0);
+        ctx.fillRect(-5.2 * sc, k * 1.4 * sc, 1.3 * sc, 1.0 * sc);
+        ctx.fillRect(3.9 * sc, k * 1.4 * sc, 1.3 * sc, 1.0 * sc);
       }
     } else if (role === 'raccoon') {
       ctx.fillStyle = 'rgba(54,54,54,0.52)';
       ctx.beginPath();
-      ctx.arc(-2.6, 0, 1.5, 0, Math.PI * 2);
-      ctx.arc(2.6, 1.4, 1.5, 0, Math.PI * 2);
+      ctx.arc(-2.6 * sc, 0, 1.5 * sc, 0, Math.PI * 2);
+      ctx.arc(2.6 * sc, 1.4 * sc, 1.5 * sc, 0, Math.PI * 2);
       ctx.fill();
     }
     ctx.restore();
-    this.trackTex.needsUpdate = true;
+    this._trackDirty = true;
   }
 
   stampBlastCrater(x, z, radius = 26) {
-    const u = ((x - WORLD.MIN_X) / (WORLD.MAX_X - WORLD.MIN_X)) * 1024;
-    const v = ((z - WORLD.MIN_Z) / (WORLD.MAX_Z - WORLD.MIN_Z)) * 1024;
-    if (u < 6 || u > 1018 || v < 6 || v > 1018) return;
-    const rPx = Math.max(8, (radius / (WORLD.MAX_X - WORLD.MIN_X)) * 1024);
+    const S = this._trackSize;
+    const u = ((x - WORLD.MIN_X) / (WORLD.MAX_X - WORLD.MIN_X)) * S;
+    const v = ((z - WORLD.MIN_Z) / (WORLD.MAX_Z - WORLD.MIN_Z)) * S;
+    if (u < 6 || u > S - 6 || v < 6 || v > S - 6) return;
+    const rPx = Math.max(4, (radius / (WORLD.MAX_X - WORLD.MIN_X)) * S);
     const ctx = this.trackCtx;
     const g = ctx.createRadialGradient(u, v, rPx * 0.1, u, v, rPx);
     g.addColorStop(0.0, 'rgba(12,12,12,0.92)');
@@ -630,7 +782,7 @@ export class BeachWorld {
     ctx.beginPath();
     ctx.arc(u, v, rPx, 0, Math.PI * 2);
     ctx.fill();
-    this.trackTex.needsUpdate = true;
+    this._trackDirty = true;
   }
 
   /**
@@ -650,7 +802,7 @@ export class BeachWorld {
         stamped++;
       }
     }
-    if (stamped > 0) this.trackTex.needsUpdate = true;
+    if (stamped > 0) this._trackDirty = true;
     this._swarmTrackCursor = (this._swarmTrackCursor + 90) % swarm.count;
   }
 
@@ -743,11 +895,38 @@ export class BeachWorld {
     this._trackWashAccum += dt;
     if (this._trackWashAccum > 0.5) {
       this._trackWashAccum = 0;
-      const swashV = ((wave.swashZ - WORLD.MIN_Z) / (WORLD.MAX_Z - WORLD.MIN_Z)) * 1024;
-      if (swashV < 1024) {
+      const S = this._trackSize;
+      const swashV = ((wave.swashZ - WORLD.MIN_Z) / (WORLD.MAX_Z - WORLD.MIN_Z)) * S;
+      if (this.trailLife > 0) {
+        this.trailLife -= 0.5;
+        const ctx = this.trailCtx;
+        ctx.save();
+        ctx.globalCompositeOperation = 'destination-out';
+        ctx.fillStyle = 'rgba(0,0,0,0.09)';
+        ctx.fillRect(0, 0, S, S);
+        ctx.clearRect(0, swashV, S, S);
+        ctx.restore();
+        this._trailDirty = true;
+        if (this.trailLife <= 0) this.clearTrails();
+      }
+      if (swashV < S) {
         this.trackCtx.fillStyle = 'rgba(128,128,128,0.22)';
-        this.trackCtx.fillRect(0, Math.max(0, swashV), 1024, 1024 - Math.max(0, swashV));
+        this.trackCtx.fillRect(0, Math.max(0, swashV), S, S - Math.max(0, swashV));
+        this._trackDirty = true;
+      }
+    }
+
+    // Coalesce dynamic canvas texture uploads to at most ~7 Hz (eliminates mobile GPU stalls!)
+    this._trackFlushAccum += dt;
+    if (this._trackFlushAccum >= 0.14) {
+      this._trackFlushAccum = 0;
+      if (this._trackDirty) {
         this.trackTex.needsUpdate = true;
+        this._trackDirty = false;
+      }
+      if (this._trailDirty) {
+        this.trailTex.needsUpdate = true;
+        this._trailDirty = false;
       }
     }
   }

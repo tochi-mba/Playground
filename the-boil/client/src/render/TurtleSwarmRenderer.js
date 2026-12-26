@@ -5,27 +5,110 @@ import { getBeachHeight, getBeachNormal, getWaterHeight, getWaveState } from '@s
 const UP = new THREE.Vector3(0, 1, 0);
 
 /**
- * Clean indexed smooth fallback geometry used only in headless Node unit tests
- * or before Blender .glb models finish loading.
+ * Helper to create a vertex-colored & UVAnim-tagged primitive part for the procedural
+ * fallback sea turtle (used in headless Node tests or while GLB assets download on slow Wi-Fi).
  */
-function buildFallbackHatchlingGeometry() {
-  const geo = new THREE.SphereGeometry(1.5, 14, 10);
-  geo.scale(0.92, 0.56, 1.24);
-  geo.translate(0, 0.72, 0);
-  const count = geo.attributes.position.count;
+function makeFallbackPartGeo(baseGeo, regionId, colorRGB, pivot = null) {
+  const geo = baseGeo.index ? baseGeo.toNonIndexed() : baseGeo;
+  const pos = geo.attributes.position;
+  const count = pos.count;
   const uv1 = new Float32Array(count * 2);
   const col = new Float32Array(count * 3);
   for (let i = 0; i < count; i++) {
-    uv1[i * 2] = 0;
-    uv1[i * 2 + 1] = 0;
-    col[i * 3] = 0.25;
-    col[i * 3 + 1] = 0.27;
-    col[i * 3 + 2] = 0.21;
+    const x = pos.getX(i);
+    const y = pos.getY(i);
+    const z = pos.getZ(i);
+    let dist = 0;
+    if (pivot) {
+      dist = Math.min(1, Math.hypot(x - pivot[0], y - pivot[1], z - pivot[2]) / 1.8);
+    }
+    uv1[i * 2] = regionId / 6.0;
+    uv1[i * 2 + 1] = dist;
+    const isBelly = regionId === 0 && y < 0.35;
+    col[i * 3] = isBelly ? 0.56 : colorRGB[0];
+    col[i * 3 + 1] = isBelly ? 0.50 : colorRGB[1];
+    col[i * 3 + 2] = isBelly ? 0.36 : colorRGB[2];
   }
   geo.setAttribute('uv1', new THREE.BufferAttribute(uv1, 2));
   geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
   geo.computeVertexNormals();
   return geo;
+}
+
+function mergeFallbackGeos(geos) {
+  let totalVerts = 0;
+  for (const g of geos) totalVerts += g.attributes.position.count;
+  const pos = new Float32Array(totalVerts * 3);
+  const norm = new Float32Array(totalVerts * 3);
+  const uv = new Float32Array(totalVerts * 2);
+  const uv1 = new Float32Array(totalVerts * 2);
+  const col = new Float32Array(totalVerts * 3);
+  let offset = 0;
+  for (const g of geos) {
+    const c = g.attributes.position.count;
+    pos.set(g.attributes.position.array, offset * 3);
+    norm.set(g.attributes.normal.array, offset * 3);
+    if (g.attributes.uv) uv.set(g.attributes.uv.array, offset * 2);
+    uv1.set(g.attributes.uv1.array, offset * 2);
+    col.set(g.attributes.color.array, offset * 3);
+    offset += c;
+    g.dispose();
+  }
+  const merged = new THREE.BufferGeometry();
+  merged.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  merged.setAttribute('normal', new THREE.BufferAttribute(norm, 3));
+  merged.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  merged.setAttribute('uv1', new THREE.BufferAttribute(uv1, 2));
+  merged.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  return merged;
+}
+
+/**
+ * Recognizable procedural sea turtle fallback geometry (domed carapace + head + 4 flippers + tail)
+ * with UVAnim joint weights so turtles NEVER look like plain moving oval eggs even if GLBs fail!
+ */
+function buildFallbackHatchlingGeometry() {
+  const shellGeo = new THREE.SphereGeometry(1.38, 14, 10);
+  shellGeo.scale(0.96, 0.44, 1.24);
+  shellGeo.translate(0, 0.66, -0.06);
+
+  const headGeo = new THREE.SphereGeometry(0.54, 10, 8);
+  headGeo.scale(0.95, 0.80, 1.28);
+  headGeo.translate(0, 0.78, 1.98);
+
+  const flGeo = new THREE.SphereGeometry(0.46, 10, 8);
+  flGeo.scale(2.15, 0.30, 0.72);
+  flGeo.rotateY(0.32);
+  flGeo.translate(-1.68, 0.46, 0.72);
+
+  const frGeo = new THREE.SphereGeometry(0.46, 10, 8);
+  frGeo.scale(2.15, 0.30, 0.72);
+  frGeo.rotateY(-0.32);
+  frGeo.translate(1.68, 0.46, 0.72);
+
+  const rlGeo = new THREE.SphereGeometry(0.36, 8, 6);
+  rlGeo.scale(1.15, 0.28, 1.55);
+  rlGeo.rotateY(-0.28);
+  rlGeo.translate(-0.98, 0.38, -1.62);
+
+  const rrGeo = new THREE.SphereGeometry(0.36, 8, 6);
+  rrGeo.scale(1.15, 0.28, 1.55);
+  rrGeo.rotateY(0.28);
+  rrGeo.translate(0.98, 0.38, -1.62);
+
+  const tailGeo = new THREE.ConeGeometry(0.18, 0.55, 6);
+  tailGeo.rotateX(-Math.PI / 2);
+  tailGeo.translate(0, 0.42, -1.85);
+
+  return mergeFallbackGeos([
+    makeFallbackPartGeo(shellGeo, 0, [0.24, 0.27, 0.20]),
+    makeFallbackPartGeo(headGeo, 1, [0.30, 0.32, 0.24], [0, 0.72, 1.38]),
+    makeFallbackPartGeo(flGeo, 2, [0.22, 0.25, 0.19], [-1.0, 0.54, 0.86]),
+    makeFallbackPartGeo(frGeo, 3, [0.22, 0.25, 0.19], [1.0, 0.54, 0.86]),
+    makeFallbackPartGeo(rlGeo, 4, [0.23, 0.26, 0.20], [-0.68, 0.44, -1.24]),
+    makeFallbackPartGeo(rrGeo, 5, [0.23, 0.26, 0.20], [0.68, 0.44, -1.24]),
+    makeFallbackPartGeo(tailGeo, 0, [0.25, 0.26, 0.20]),
+  ]);
 }
 
 function patchSwarmTurtleShader(shader, isDepth = false) {
@@ -372,11 +455,56 @@ export class TurtleSwarmRenderer {
       });
       rig.add(clone);
     } else {
-      const fallback = new THREE.Mesh(buildFallbackHatchlingGeometry(), this.heroMat);
-      fallback.castShadow = true;
-      fallback.receiveShadow = true;
-      rig.add(fallback);
-      parts.carapace = fallback;
+      // Articulated procedural sea turtle fallback (Carapace + Head + 4 Flippers + Tail)
+      // pivoted at exact anatomical joints so the player NEVER moves around as a plain oval egg!
+      const makePart = (name, geo, colRGB, pos) => {
+        const m = new THREE.Mesh(makeFallbackPartGeo(geo, 0, colRGB), this.heroMat);
+        m.name = name;
+        m.position.set(pos[0], pos[1], pos[2]);
+        m.castShadow = true;
+        m.receiveShadow = true;
+        rig.add(m);
+        return m;
+      };
+
+      const shellGeo = new THREE.SphereGeometry(1.38, 16, 12);
+      shellGeo.scale(0.96, 0.44, 1.24);
+      shellGeo.translate(0, 0.66, -0.06);
+      parts.carapace = makePart('Carapace', shellGeo, [0.24, 0.27, 0.20], [0, 0, 0]);
+
+      const headGeo = new THREE.SphereGeometry(0.54, 12, 10);
+      headGeo.scale(0.95, 0.80, 1.28);
+      headGeo.translate(0, 0.06, 0.60);
+      parts.head = makePart('Head', headGeo, [0.30, 0.32, 0.24], [0, 0.72, 1.38]);
+
+      const flGeo = new THREE.SphereGeometry(0.46, 12, 8);
+      flGeo.scale(2.15, 0.30, 0.72);
+      flGeo.rotateY(0.32);
+      flGeo.translate(-0.74, -0.08, -0.14);
+      parts.flipL = makePart('FlipperFL', flGeo, [0.22, 0.25, 0.19], [-1.00, 0.54, 0.86]);
+
+      const frGeo = new THREE.SphereGeometry(0.46, 12, 8);
+      frGeo.scale(2.15, 0.30, 0.72);
+      frGeo.rotateY(-0.32);
+      frGeo.translate(0.74, -0.08, -0.14);
+      parts.flipR = makePart('FlipperFR', frGeo, [0.22, 0.25, 0.19], [1.00, 0.54, 0.86]);
+
+      const rlGeo = new THREE.SphereGeometry(0.36, 10, 8);
+      rlGeo.scale(1.15, 0.28, 1.55);
+      rlGeo.rotateY(-0.28);
+      rlGeo.translate(-0.30, -0.06, -0.38);
+      parts.rearL = makePart('FlipperRL', rlGeo, [0.23, 0.26, 0.20], [-0.68, 0.44, -1.24]);
+
+      const rrGeo = new THREE.SphereGeometry(0.36, 10, 8);
+      rrGeo.scale(1.15, 0.28, 1.55);
+      rrGeo.rotateY(0.28);
+      rrGeo.translate(0.30, -0.06, -0.38);
+      parts.rearR = makePart('FlipperRR', rrGeo, [0.23, 0.26, 0.20], [0.68, 0.44, -1.24]);
+
+      const tailGeo = new THREE.ConeGeometry(0.18, 0.55, 6);
+      tailGeo.rotateX(-Math.PI / 2);
+      tailGeo.translate(0, -0.02, -0.26);
+      parts.tail = makePart('Tail', tailGeo, [0.25, 0.26, 0.20], [0, 0.44, -1.58]);
     }
 
     // Store initial rest transforms so animations compose cleanly without drift
@@ -472,15 +600,23 @@ export class TurtleSwarmRenderer {
     const dummy = this._dummy;
     const attrArr = this.animAttr.array;
 
+    if (!this._hiddenMask || this._hiddenMask.length < this.count) {
+      this._hiddenMask = new Uint8Array(Math.max(this.maxCount, this.count));
+    }
+
     for (let i = 0; i < this.count; i++) {
       const s = swarm.state[i];
       if (i === myTurtleId || s === TURTLE_STATE.DEAD || s === TURTLE_STATE.ESCAPED || s === TURTLE_STATE.EGG) {
-        dummy.scale.set(0, 0, 0);
-        dummy.position.set(0, -200, 0);
-        dummy.updateMatrix();
-        this.instanced.setMatrixAt(i, dummy.matrix);
+        if (!this._hiddenMask[i]) {
+          dummy.scale.set(0, 0, 0);
+          dummy.position.set(0, -200, 0);
+          dummy.updateMatrix();
+          this.instanced.setMatrixAt(i, dummy.matrix);
+          this._hiddenMask[i] = 1;
+        }
         continue;
       }
+      this._hiddenMask[i] = 0;
 
       const px = swarm.x[i];
       const pz = swarm.z[i];

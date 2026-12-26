@@ -46,14 +46,21 @@ export function generateBeachLayout(seed = 1337, biomeId = 'florida_moonlight') 
     const z = -310 + rng() * 440;
     // Keep directly inside nest center clear
     if (nests.some((n) => Math.hypot(n.x - x, n.z - z) < 62)) continue;
+    const rx = 15 + rng() * 10;
+    const rz = 24 + rng() * 14;
+    const rot = (rng() - 0.5) * 1.4;
     footprints.push({
       id: footprints.length,
       x,
       z,
-      rx: 15 + rng() * 10,
-      rz: 24 + rng() * 14,
+      rx,
+      rz,
+      invRx: 1 / rx,
+      invRz: 1 / rz,
       depth: 6.2 + rng() * 3.6,
-      rot: (rng() - 0.5) * 1.4,
+      rot,
+      cosR: Math.cos(-rot),
+      sinR: Math.sin(-rot),
     });
   }
 
@@ -324,10 +331,10 @@ export function getBeachHeight(x, z, layout) {
       const dx = x - fp.x;
       const dz = z - fp.z;
       if (dx < -48 || dx > 48 || dz < -48 || dz > 48) continue;
-      const c = Math.cos(-fp.rot);
-      const s = Math.sin(-fp.rot);
-      const lx = (dx * c - dz * s) / fp.rx;
-      const lz = (dx * s + dz * c) / fp.rz;
+      const c = fp.cosR !== undefined ? fp.cosR : Math.cos(-fp.rot);
+      const s = fp.sinR !== undefined ? fp.sinR : Math.sin(-fp.rot);
+      const lx = (dx * c - dz * s) * (fp.invRx !== undefined ? fp.invRx : 1 / fp.rx);
+      const lz = (dx * s + dz * c) * (fp.invRz !== undefined ? fp.invRz : 1 / fp.rz);
       const q = lx * lx + lz * lz;
       if (q < 1.85) {
         const r = Math.sqrt(q);

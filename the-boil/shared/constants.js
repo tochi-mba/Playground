@@ -79,6 +79,7 @@ export const BALANCE = {
   FRIEND_FLIP_SEC: 0.8,
   LIVE_CARRY_SEC: 3.0,
   CARRY_STRUGGLE_TAPS: 11,
+  CARRY_CLAMP_CD_SEC: 0.85,
   AFK_AUTOPILOT_SEC: 16,
   AFK_PREDATOR_SEC: 20,
   DISCONNECT_GRACE_SEC: 20,
@@ -111,6 +112,38 @@ export const BALANCE = {
   VOICE_SHOUT_RADIUS: 560,   // 28 m at 20×
   SURF_MASK_RADIUS: 340,     // 17 m
   ROLLING_SLICE_PER_TICK: 130,
+};
+
+// Asymmetric per-predator Live-Carry Tug-of-War profiles
+export const CARRY_PROFILES = {
+  seagull: {
+    durSec: 3.8,
+    tapsToEscape: 7,
+    clampKnockback: 0.14,
+    clampTimeCut: 0.25,
+    aiEscapeRate: 0.32,
+  },
+  crab: {
+    durSec: 3.2,
+    tapsToEscape: 9,
+    clampKnockback: 0.16,
+    clampTimeCut: 0.28,
+    aiEscapeRate: 0.25,
+  },
+  raccoon: {
+    durSec: 2.8,
+    tapsToEscape: 11,
+    clampKnockback: 0.18,
+    clampTimeCut: 0.30,
+    aiEscapeRate: 0.20,
+  },
+  shark: {
+    durSec: 2.2,
+    tapsToEscape: 13,
+    clampKnockback: 0.16,
+    clampTimeCut: 0.32,
+    aiEscapeRate: 0.16,
+  },
 };
 
 // 4-Chirp Wheel (Tap = Whisper, Hold = Loud Shout/Bait)
@@ -218,7 +251,7 @@ export const FIELD_GUIDE_ANIMALS = [
     latin: 'Caretta caretta / Lepidochelys olivacea',
     zone: 'Nest → Dry Sand → Surf → Sargassum',
     summary: 'Roughly 1 in 1,000 hatchlings survive to adulthood. Emerging together at night in a synchronized boil overwhelms predators by sheer numbers.',
-    controls: 'Match swarm rhythm with F to blend in, Burst Sprint with Shift, Hunker/Tuck with C (deflects gull dives & anchors against waves), Flip friends with E, Dive under breakers with Space. Mash Space/A-D to wriggle free if grabbed!',
+    controls: 'Match swarm rhythm with F to blend in, Sprint with Shift near two turtles to save stamina, Hunker/Tuck with C (deflects gull dives & anchors against waves), Flip friends with E, Dive under breakers with Space. Mash Space/A-D to wriggle free if grabbed!',
   },
   {
     id: 'seagull',
@@ -226,7 +259,7 @@ export const FIELD_GUIDE_ANIMALS = [
     latin: 'Leucophaeus atricilla',
     zone: 'Sky & Open Sand',
     summary: 'Patrols the moonlit horizon looking for moving silhouettes breaking formation. Diving too often or eating decoys fills the crop fast.',
-    controls: 'Steer glide with WASD/Mouse or Phone Gyro. Climb high with Space, hold LMB to fold wings & stoop-dive to the sand, release/click LMB near prey to snatch. Press Q / RMB to Screech & scatter AI.',
+    controls: 'Steer glide with WASD/Mouse or Phone Gyro. Climb high with Space, hold LMB to fold wings & stoop-dive to the sand, keep holding to auto-snatch or click when low. Press Q / RMB to Screech & scatter AI.',
   },
   {
     id: 'crab',
@@ -234,7 +267,7 @@ export const FIELD_GUIDE_ANIMALS = [
     latin: 'Ocypode quadrata',
     zone: 'Dunes, Burrow Mounds & Wet Swash',
     summary: 'Translucent, razor-fast ambush predator hiding in deep sand burrows. Feels footsteps and voice vibrations travelling through sand.',
-    controls: 'Scuttle at speed with WASD + Shift sprint. Press Q / RMB to burrow underground and sense footsteps & voice ripples. LMB to lunge-grab.',
+    controls: 'Scuttle at speed with WASD + Shift sprint. Press Q / RMB to burrow underground and sense footsteps & voice ripples. LMB to lunge-grab. Burrow for 1.25s for extra reach.',
   },
   {
     id: 'raccoon',
@@ -242,7 +275,7 @@ export const FIELD_GUIDE_ANIMALS = [
     latin: 'Procyon lotor / Nasua narica',
     zone: 'Upper Dunes & Debris Line',
     summary: 'Acute nocturnal hunter patrolling driftwood and seaweed cover. Can flip debris to flush hiding hatchlings and switch on beach lanterns.',
-    controls: 'Press Q / RMB to pulse Keen Hearing & highlight noisy voices. Press E near seaweed, driftwood, or lanterns to flush cover or disorient the herd. LMB to pounce.',
+    controls: 'Press Q / RMB to pulse Keen Hearing & highlight noisy voices. Press E near seaweed, driftwood, or lanterns to flush cover or disorient the herd. Flushing cover gives 2.5s of extra speed. LMB to pounce.',
   },
   {
     id: 'shark',
@@ -250,7 +283,7 @@ export const FIELD_GUIDE_ANIMALS = [
     latin: 'Carcharhinus melanopterus',
     zone: 'Breaking Surf & Shallows',
     summary: 'Cruises just behind the shorebreak waiting for frantic hatchlings entering the water. Unlocked mid-match once the herd hits the wet zone.',
-    controls: 'Ride wave crests for bonus speed. Press Q / RMB for Electro-Sense pinging thrashing swimmers. LMB to hydro-lunge — avoid stranding on dry sand.',
+    controls: 'Ride wave crests for bonus speed. Press Q / RMB for Electro-Sense pinging thrashing swimmers. LMB to lunge, or hold Space first to breach — avoid stranding on dry sand.',
   },
   {
     id: 'sealion',

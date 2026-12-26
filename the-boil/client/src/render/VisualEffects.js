@@ -13,6 +13,7 @@ export class VisualEffects {
     this.scene = scene;
     this.assets = assets;
     this.ripples = [];
+    this.bloodClouds = [];
     this.explosions = [];
     this.flares = [];
     this._fireballGeo = new THREE.SphereGeometry(1, 32, 22);
@@ -408,6 +409,34 @@ export class VisualEffects {
     }
   }
 
+  spawnBlood(x, y, z, inWater) {
+    const count = inWater ? 12 : 28;
+    for (let i = 0; i < count; i++) {
+      const angle = Math.random() * Math.PI * 2;
+      const speed = Math.random() * (inWater ? 5 : 18);
+      this._emitParticle(x, y, z, Math.cos(angle) * speed, Math.random() * (inWater ? 4 : 21),
+        Math.sin(angle) * speed, 0.25 + Math.random() * 0.28, 0.004, 0.002, inWater ? 1.1 : 0.42, inWater ? 2 : 100);
+    }
+    if (!inWater) return;
+    for (let i = 0; i < 5; i++) {
+      if (this.bloodClouds.length >= 40) this.removeBloodCloud(0);
+      const material = new THREE.SpriteMaterial({
+        map: this.assets?.textures?.particleSand, color: 0x780b11,
+        transparent: true, depthWrite: false, rotation: Math.random() * Math.PI,
+      });
+      const sprite = new THREE.Sprite(material);
+      sprite.position.set(x + Math.random() * 4 - 2, y, z + Math.random() * 4 - 2);
+      this.scene.add(sprite);
+      this.bloodClouds.push({ sprite, age: 0, drift: Math.random() * 4 - 2 });
+    }
+  }
+
+  removeBloodCloud(index) {
+    const [{ sprite }] = this.bloodClouds.splice(index, 1);
+    this.scene.remove(sprite);
+    sprite.material.dispose();
+  }
+
   spawnSandPuff(x, y, z, color = 0xdccbb0, count = 14) {
     const c = new THREE.Color(color);
     for (let i = 0; i < count; i++) {
@@ -555,6 +584,21 @@ export class VisualEffects {
   update(dt) {
     const safeDt = Math.min(0.08, Math.max(0.001, dt || 1 / 60));
 
+    for (let i = this.bloodClouds.length - 1; i >= 0; i--) {
+      const cloud = this.bloodClouds[i];
+      cloud.age += safeDt;
+      const t = cloud.age / 3.2;
+      if (t >= 1) {
+        this.removeBloodCloud(i);
+        continue;
+      }
+      const { sprite, drift } = cloud;
+      sprite.position.x += drift * safeDt;
+      sprite.position.z += 2.5 * safeDt;
+      sprite.scale.set(4 + 21 * t, 3 + 9 * t, 1);
+      sprite.material.opacity = 0.52 * (1 - t) ** 2;
+    }
+
     for (let i = this.ripples.length - 1; i >= 0; i--) {
       const r = this.ripples[i];
       r.age += safeDt;
@@ -616,15 +660,15 @@ export class VisualEffects {
       }
     }
 
-    let anyAlive = false;
+    let sandChanged = false;
     for (let i = 0; i < MAX_PARTICLES; i++) {
       if (this._pAge[i] >= this._pDur[i]) continue;
+      sandChanged = true;
       this._pAge[i] += safeDt;
       const k = i * 3;
       if (this._pAge[i] >= this._pDur[i]) {
         this._pPos[k + 1] = -9999;
       } else {
-        anyAlive = true;
         this._pVel[k + 1] -= this._pGrav[i] * safeDt;
         this._pPos[k] += this._pVel[k] * safeDt;
         this._pPos[k + 1] += this._pVel[k + 1] * safeDt;
@@ -632,20 +676,20 @@ export class VisualEffects {
       }
     }
 
-    if (anyAlive || this._pCursor > 0) {
+    if (sandChanged) {
       this._sandGeo.attributes.position.needsUpdate = true;
       this._sandGeo.attributes.color.needsUpdate = true;
     }
 
-    let anyBubble = false;
+    let bubbleChanged = false;
     for (let i = 0; i < this._bCount; i++) {
       if (this._bAge[i] >= this._bDur[i]) continue;
+      bubbleChanged = true;
       this._bAge[i] += safeDt;
       const k = i * 3;
       if (this._bAge[i] >= this._bDur[i] || this._bPos[k + 1] > -4.8) {
         this._bPos[k + 1] = -9999;
       } else {
-        anyBubble = true;
         this._bVel[k + 1] = Math.min(11, this._bVel[k + 1] - this._bGrav[i] * safeDt);
         const wob = Math.sin(this._bAge[i] * 8.5 + i * 1.7) * 1.6;
         this._bPos[k] += (this._bVel[k] + wob) * safeDt;
@@ -653,7 +697,7 @@ export class VisualEffects {
         this._bPos[k + 2] += this._bVel[k + 2] * safeDt;
       }
     }
-    if (anyBubble || this._bCursor > 0) {
+    if (bubbleChanged) {
       this._bubbleGeo.attributes.position.needsUpdate = true;
       this._bubbleGeo.attributes.color.needsUpdate = true;
     }

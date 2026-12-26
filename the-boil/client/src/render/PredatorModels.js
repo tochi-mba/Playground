@@ -267,9 +267,9 @@ export class PredatorModels {
           normalScale: new THREE.Vector2(0.45, 0.45),
           roughness: 0.90,
           metalness: 0.0,
-          sheen: 0.62,
+          sheen: 0.32,
           sheenRoughness: 0.72,
-          sheenColor: new THREE.Color(0x9fb2c8),
+          sheenColor: new THREE.Color(0xc3b7a3),
         });
         clone.traverse((c) => {
           if (c.isMesh) {
@@ -425,7 +425,8 @@ export class PredatorModels {
   sync(list, time, layout, localId = null) {
     const dt = this._lastTime > 0 ? Math.min(0.08, Math.max(0.001, time - this._lastTime)) : 1 / 60;
     this._lastTime = time;
-    const aliveIds = new Set();
+    const aliveIds = this._aliveIds || (this._aliveIds = new Set());
+    aliveIds.clear();
 
     for (const item of list) {
       aliveIds.add(item.id);

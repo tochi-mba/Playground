@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as THREE from 'three';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { TURTLE_STATE } from '../../shared/constants.js';
 import { generateBeachLayout } from '../../shared/terrain.js';
 import { SwarmEngine } from '../../shared/swarmMath.js';
@@ -32,6 +33,29 @@ function readPngHeader(filepath) {
 }
 
 describe('Blender 5.3 sculpted GLB models, PBR textures & headless Three.js renderer math', () => {
+  it('renders the outer faces of each hatchling body part', async () => {
+    const bytes = fs.readFileSync(path.join(PUBLIC_DIR, 'models/hatchling_hero.glb'));
+    const { scene } = await new GLTFLoader().parseAsync(
+      bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength), ''
+    );
+    // Reversed triangle winding gives negative signed volume and a hollow shell.
+    scene.traverse(mesh => {
+      if (!mesh.isMesh) return;
+      const { index, attributes } = mesh.geometry;
+      const a = new THREE.Vector3();
+      const b = new THREE.Vector3();
+      const c = new THREE.Vector3();
+      let volume = 0;
+      for (let i = 0; i < index.count; i += 3) {
+        a.fromBufferAttribute(attributes.position, index.getX(i));
+        b.fromBufferAttribute(attributes.position, index.getX(i + 1));
+        c.fromBufferAttribute(attributes.position, index.getX(i + 2));
+        volume += a.dot(b.cross(c)) / 6;
+      }
+      assert.ok(volume > 0, mesh.name + ' has inward-facing triangles');
+    });
+  });
+
   it('validates all 14 Blender .glb assets have expected anatomical nodes, normals, UVs, and vertex colors', () => {
     const expectations = {
       'hatchling_hero.glb': ['Carapace', 'Head', 'FlipperFL', 'FlipperFR', 'FlipperRL', 'FlipperRR', 'Tail'],

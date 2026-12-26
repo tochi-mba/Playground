@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { WORLD } from '@shared/constants.js';
-import { getBeachHeight, getBeachNormal } from '@shared/terrain.js';
+import { createRng, getBeachHeight, getBeachNormal } from '@shared/terrain.js';
 
 /**
  * Builds all sculpted Blender .glb coastal props, instanced dune sea oats,
@@ -8,6 +8,7 @@ import { getBeachHeight, getBeachNormal } from '@shared/terrain.js';
  * half-buried coastal beach mines, and the pelagic Sargassum raft goal.
  */
 export function buildBeachProps(world) {
+  buildShingle(world);
   buildNestMarkers(world);
   buildDriftwood(world);
   buildSeaweed(world);
@@ -18,6 +19,34 @@ export function buildBeachProps(world) {
   buildMines(world);
   buildRocks(world);
   buildSargassumGoal(world);
+}
+
+// Small bands of shell grit and tide-worn stone along the high-water line.
+function buildShingle(world) {
+  const rng = createRng(48291);
+  const stone = new THREE.InstancedMesh(
+    new THREE.IcosahedronGeometry(1, 0),
+    new THREE.MeshStandardMaterial({ roughness: 0.85 }),
+    1800
+  );
+  const palette = world.biome.id === 'galapagos_dusk'
+    ? [0x312e2a, 0x645449, 0x87786c, 0xb8afa4]
+    : [0x997d62, 0xcfac82, 0x74685d, 0xede1cc];
+  const transform = new THREE.Object3D();
+  const tint = new THREE.Color();
+  for (let i = 0; i < stone.count; i++) {
+    const x = (rng() - 0.5) * 1460;
+    const z = i % 3 ? 102 + 20 * Math.sin(x * 0.023) + 46 * (rng() - rng()) : -430 + rng() * 530;
+    const size = 0.18 + rng() ** 4 * 1.35;
+    transform.position.set(x, getBeachHeight(x, z, world.layout), z);
+    transform.scale.set(size, size * (0.25 + rng() * 0.3), size * (0.5 + rng() * 0.5));
+    transform.rotation.set(rng() * 0.4, rng() * Math.PI, rng() * 0.25);
+    transform.updateMatrix();
+    stone.setMatrixAt(i, transform.matrix);
+    stone.setColorAt(i, tint.setHex(palette[Math.floor(rng() * palette.length)]));
+  }
+  stone.receiveShadow = true;
+  world.group.add(stone);
 }
 
 function buildNestMarkers(world) {
@@ -86,7 +115,7 @@ function buildDriftwood(world) {
       mesh.traverse((c) => {
         if (c.isMesh) {
           c.material = mat;
-          c.castShadow = true;
+          c.castShadow = false;
           c.receiveShadow = true;
         }
       });
@@ -140,7 +169,7 @@ function buildSeaweed(world) {
       inst.traverse((c) => {
         if (c.isMesh) {
           c.material = mat;
-          c.castShadow = true;
+          c.castShadow = false;
           c.receiveShadow = true;
         }
       });
@@ -208,7 +237,7 @@ function buildSeaOatsInstanced(world) {
   const bladesPerClump = 30;
   const total = world.layout.seaOats.length * bladesPerClump;
   const inst = new THREE.InstancedMesh(bladeGeo, bladeMat, total);
-  inst.castShadow = true;
+  inst.castShadow = false;
   inst.receiveShadow = true;
 
   const dummy = new THREE.Object3D();

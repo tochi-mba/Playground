@@ -49,6 +49,13 @@ export class LobbyController {
 
   _populateFieldGuide() {
     const grid = $('field-guide-grid');
+    const touchControls = {
+      turtle: 'Drag on the left to move and on the right to look. Push farther to sprint. Stay near two turtles to save stamina. Tap Camo to blend in, Tuck to shield yourself or Flip to help a friend. Hold Dive under waves. Tap repeatedly to escape a grab.',
+      seagull: 'Steer with the left thumb. Hold Dive Grab to swoop and auto-snatch, then Climb for another pass. Screech scatters the swarm.',
+      crab: 'Move sideways for extra speed. Tap Burrow on dry sand to sense footsteps. Wait 1.25s for a longer Grab.',
+      raccoon: 'Listen for rustling. Use seaweed or driftwood for a speed boost, then Grab to pounce.',
+      shark: 'Steer with the left thumb. Sense reveals movement in the water. Hold Dive and tap Lunge to breach and catch divers. Ride crests for a speed boost.',
+    };
     grid.innerHTML = FIELD_GUIDE_ANIMALS.map(
       (a) => `
       <article class="guide-card">
@@ -56,7 +63,7 @@ export class LobbyController {
         <h3>${escapeHtml(a.name)}</h3>
         <p><strong>Habitat:</strong> ${escapeHtml(a.zone)}</p>
         <p>${escapeHtml(a.summary)}</p>
-        <p><strong>Controls:</strong> ${escapeHtml(a.controls)}</p>
+        <p><strong>Controls:</strong> ${escapeHtml(this.app.input.isTouchDevice ? touchControls[a.id] ?? a.controls : a.controls)}</p>
       </article>`
     ).join('');
   }
@@ -126,7 +133,7 @@ export class LobbyController {
     $('btn-join-submit').addEventListener('click', () => {
       const code = ($('join-code-input').value || '').trim().toUpperCase();
       if (code.length < 4) {
-        $('join-error').textContent = 'Enter a 4-letter beach code.';
+        $('join-error').textContent = 'Enter a 4-character beach code.';
         return;
       }
       this.joinRoomByCode(code);
@@ -134,7 +141,26 @@ export class LobbyController {
 
     $('btn-field-guide').addEventListener('click', () => $('modal-guide').classList.remove('hidden'));
     $('btn-settings').addEventListener('click', () => $('modal-settings').classList.remove('hidden'));
-    $('btn-hud-settings').addEventListener('click', () => $('modal-settings').classList.remove('hidden'));
+    $('btn-hud-settings').addEventListener('click', () => {
+      app.input.resetTouch?.();
+      $('modal-settings').classList.remove('hidden');
+    });
+    if (app.input.isTouchDevice && document.fullscreenEnabled) {
+      const button = $('btn-landscape');
+      button.classList.remove('hidden');
+      button.addEventListener('click', async () => {
+        if (document.fullscreenElement) return document.exitFullscreen();
+        try {
+          await document.documentElement.requestFullscreen();
+          await screen.orientation?.lock?.('landscape');
+        } catch {
+          app.hud.showCaption('Turn your phone sideways for landscape');
+        }
+      });
+      document.addEventListener('fullscreenchange', () => {
+        button.textContent = document.fullscreenElement ? 'Exit full' : 'Full screen';
+      });
+    }
     $('btn-hud-sound').addEventListener('click', () => {
       const muted = app.sound.volume > 0.05;
       const nextVol = muted ? 0 : 0.8;
@@ -150,6 +176,7 @@ export class LobbyController {
 
     // Lobby actions
     $('btn-leave-lobby').addEventListener('click', () => {
+      this.setHotel(null);
       app.socket.emit('leave_room');
       app.roomCode = null;
       app._setScreen('menu');
@@ -193,6 +220,34 @@ export class LobbyController {
         $(id)?.addEventListener('change', pushHostSettings);
       }
     );
+
+    const hotelButton = $('hotel-wifi');
+    hotelButton.addEventListener('click', () => {
+      if (!app.socket.connected) return;
+      const enabled = !this.hotel;
+      const code = app.roomCode;
+      hotelButton.disabled = true;
+      $('hotel-status').textContent = enabled ? 'Creating a public invite…' : 'Closing public invite…';
+      app.socket.timeout(35000).emit('hotel_wifi', { enabled }, (err, result) => {
+        hotelButton.disabled = false;
+        if (code !== app.roomCode) return;
+        if (err || result?.error) {
+          $('hotel-status').textContent = result?.error || 'Connection timed out. Try again.';
+          return;
+        }
+        this.setHotel(result.stopped ? null : result);
+      });
+    });
+    app.socket.on('hotel_closed', () => this.setHotel(null, 'Hotel Wi-Fi disconnected. Try again.'));
+    app.socket.on('disconnect', () => this.setHotel(null));
+    $('copy-invite').addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText($('lan-url-text').textContent);
+        $('copy-invite').textContent = 'Copied!';
+      } catch {
+        $('hotel-status').textContent = 'Press and hold the link to copy it.';
+      }
+    });
 
     // QR Code toggles & interface selector
     $('qr-mode-https').addEventListener('click', () => {
@@ -259,6 +314,7 @@ export class LobbyController {
     });
     $('btn-end-lobby').addEventListener('click', () => app._setScreen('lobby'));
     $('btn-end-menu').addEventListener('click', () => {
+      this.setHotel(null);
       app.socket.emit('leave_room');
       app._setScreen('menu');
     });
@@ -295,6 +351,7 @@ export class LobbyController {
     $('btn-recenter-gyro').addEventListener('click', () => app.input.recenterGyro());
     $('btn-settings-leave').addEventListener('click', () => {
       $('modal-settings').classList.add('hidden');
+      this.setHotel(null);
       app.socket.emit('leave_room');
       app._setScreen('menu');
     });
@@ -331,12 +388,13 @@ export class LobbyController {
       } else {
         app.input.touchButtons.sprint = true;
       }
+      primEl.setPointerCapture(e.pointerId);
       primEl.classList.add('active');
     });
     const primUp = () => {
       if (app.myRole !== ROLES.TURTLE && app.input.touchButtons.attack) app._onAttackRelease();
       app.input.touchButtons.attack = false;
-      app.input.touchButtons.sprint = false;
+      if (app.myRole === ROLES.TURTLE) app.input.touchButtons.sprint = false;
       primEl.classList.remove('active');
     };
     primEl.addEventListener('pointerup', primUp);
@@ -350,11 +408,12 @@ export class LobbyController {
       } else {
         app.input.touchButtons.sprint = true;
       }
+      diveEl.setPointerCapture(e.pointerId);
       diveEl.classList.add('active');
     });
     const diveUp = () => {
       app.input.touchButtons.dive = false;
-      app.input.touchButtons.sprint = false;
+      app.input.touchButtons.sprint = primEl.classList.contains('active') && app.myRole === ROLES.TURTLE;
       diveEl.classList.remove('active');
     };
     diveEl.addEventListener('pointerup', diveUp);
@@ -468,7 +527,13 @@ export class LobbyController {
   applyLobbyState(state) {
     const app = this.app;
     app.lobbyState = state;
-    app.isHost = state.hostId === app.myId;
+    app.isHost = state.hostId === app.socket.id;
+    const localHost = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
+    $('hotel-wifi').classList.toggle('hidden', !app.isHost || !localHost);
+    if (this.hotel && state.code !== app.roomCode) this.setHotel(null);
+    const localPlayer = state.players.find(player => player.id === app.socket.id);
+    this.myReady = Boolean(localPlayer?.ready);
+    $('btn-ready').textContent = this.myReady ? 'Ready ✓' : 'Ready Up';
     $('lobby-code').textContent = state.code;
     $('lobby-player-count').textContent = `${state.players.length} ${state.players.length === 1 ? 'player' : 'players'}`;
     $('btn-start-match').classList.toggle('hidden', !app.isHost);
@@ -501,7 +566,7 @@ export class LobbyController {
       .join('');
 
     if (app.screen === 'lobby') {
-      app.sceneMgr.setBiome(state.settings.biome);
+      if (app.sceneMgr.biome.id !== state.settings.biome) app.sceneMgr.setBiome(state.settings.biome);
       app.swarmRenderer.showLobbyEggs(state.players, app.layout.nests[1], app.layout);
       app.voice.syncPeers(state.players, app.myId);
     }
@@ -509,6 +574,7 @@ export class LobbyController {
 
   _applyLanInfo(info) {
     if (!info || info.error) return;
+    if (info.publicInvite) return this.setHotel(info.publicInvite);
     this.lanInfo = info;
     const sel = $('lan-iface-select');
     if (sel.options.length === 0 && info.interfaces) {
@@ -539,7 +605,25 @@ export class LobbyController {
     } catch {}
   }
 
+  setHotel(invite, message = '') {
+    this.hotel = invite;
+    $('hotel-wifi').textContent = invite ? 'Stop Hotel Wi-Fi' : 'Hotel Wi-Fi';
+    $('hotel-wifi').setAttribute('aria-pressed', String(Boolean(invite)));
+    $('hotel-status').textContent = invite ? 'Public invite active.' : message;
+    $('lan-iface-select').classList.toggle('hidden', Boolean(invite));
+    document.querySelector('.qr-toggle').classList.toggle('hidden', Boolean(invite));
+    $('lan-tip-text').classList.toggle('hidden', Boolean(invite));
+    $('copy-invite').classList.toggle('hidden', !invite);
+    $('copy-invite').textContent = 'Copy link';
+    this._renderQr();
+  }
+
   _renderQr() {
+    if (this.hotel) {
+      $('lan-qr-img').src = this.hotel.qr;
+      $('lan-url-text').textContent = this.hotel.url;
+      return;
+    }
     if (!this.lanInfo) return;
     const useHttps = this.qrMode === 'https' && Boolean(this.lanInfo.qrHttps);
     $('lan-qr-img').src = useHttps ? this.lanInfo.qrHttps : this.lanInfo.qrHttp;

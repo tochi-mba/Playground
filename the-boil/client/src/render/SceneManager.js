@@ -3,9 +3,10 @@ import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
 import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
-import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { BIOMES, WORLD, TURTLE_STATE } from '@shared/constants.js';
 import { getBeachHeight, getWaterHeight } from '@shared/terrain.js';
+
+const CAM_PROBES = [0.35, 0.68];
 
 const CINEMATIC_GRADE_SHADER = {
   uniforms: {
@@ -82,6 +83,8 @@ const CINEMATIC_GRADE_SHADER = {
       col += dither;
 
       gl_FragColor = vec4(max(col, 0.0), 1.0);
+      #include <tonemapping_fragment>
+      #include <colorspace_fragment>
     }
   `,
 };
@@ -121,8 +124,18 @@ export class SceneManager {
     this._fogMult = 1.0;
     this._hatchBlend = 1; // 0 = inside egg, smoothly ramps 0->1 over 1.15s on emergence!
     this._wasEggMode = false;
-    this._shadowFrustum = 175;
+    this._shadowFrustum = 115;
+    this._baseShadowFrustum = 115;
     this._moonDir = new THREE.Vector3(0.18, 0.34, 0.92).normalize();
+    this._tmpPos = new THREE.Vector3();
+    this._tmpLook = new THREE.Vector3();
+    this._isTouch =
+      typeof window !== 'undefined' &&
+      ('ontouchstart' in window || (typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0));
+    this._maxDpr = 1.45;
+    this._currentDpr = 1.0;
+    this._adaptiveFrames = 0;
+    this._adaptiveTime = 0;
     this._envRT = null;
     this._pmrem = new THREE.PMREMGenerator(this.renderer);
     this._pmrem.compileEquirectangularShader();
@@ -149,6 +162,7 @@ export class SceneManager {
         uCloudTint: { value: new THREE.Color(0x284361) },
         uUnderwater: { value: 0 },
         uUwColor: { value: new THREE.Color(0x062838) },
+        uDirectOutput: { value: 0 },
       },
       vertexShader: /* glsl */ `
         varying vec3 vLocalDir;
@@ -167,6 +181,7 @@ export class SceneManager {
         uniform float uTime;
         uniform float uUnderwater;
         uniform vec3 uUwColor;
+        uniform float uDirectOutput;
         varying vec3 vLocalDir;
 
         float hash(vec2 p) {
@@ -207,11 +222,13 @@ export class SceneManager {
           float horizonBand = exp(-abs(d.y - 0.025) * 10.5);
           col += mix(uHorizonColor, uMoonColor, 0.25) * horizonBand * 0.42;
 
-          // Subtle Milky Way faint nebula band high overhead
+          // Subtle Milky Way faint nebula band high overhead (guarded to skip 4-octave fbm on dark sky!)
           float mwAxis = abs(d.x * 0.72 + d.z * 0.42 - d.y * 0.55);
           float mw = exp(-mwAxis * mwAxis * 9.0) * smoothstep(0.14, 0.52, elev);
-          float mwTex = fbm(d.xz / (elev + 0.35) * 3.5);
-          col += vec3(0.09, 0.13, 0.20) * mw * mwTex * 0.55;
+          if (mw > 0.01) {
+            float mwTex = fbm(d.xz / (elev + 0.35) * 3.5);
+            col += vec3(0.09, 0.13, 0.20) * mw * mwTex * 0.55;
+          }
 
           // Anti-aliased crisp circular stars (two scales, subtle color temperature)
           if (elev > 0.05) {
@@ -269,8 +286,10 @@ export class SceneManager {
           }
 
           gl_FragColor = vec4(col, 1.0);
-          #include <tonemapping_fragment>
-          #include <colorspace_fragment>
+          if (uDirectOutput > 0.5) {
+            #include <tonemapping_fragment>
+            #include <colorspace_fragment>
+          }
         }
       `,
     });
@@ -310,14 +329,13 @@ export class SceneManager {
     const h = Math.max(1, this.canvas.clientHeight || window.innerHeight);
     this.composer = new EffectComposer(this.renderer);
     this.renderPass = new RenderPass(this.scene, this.camera);
-    this.bloomPass = new UnrealBloomPass(new THREE.Vector2(w, h), 0.22, 0.50, 1.15);
+    // Half-resolution bloom gives identical velvety HDR moonlight glow at 4x fewer fragment invocations!
+    this.bloomPass = new UnrealBloomPass(new THREE.Vector2(Math.max(1, w >> 1), Math.max(1, h >> 1)), 0.24, 0.52, 1.12);
     this.gradePass = new ShaderPass(CINEMATIC_GRADE_SHADER);
-    this.outputPass = new OutputPass();
 
     this.composer.addPass(this.renderPass);
     this.composer.addPass(this.bloomPass);
     this.composer.addPass(this.gradePass);
-    this.composer.addPass(this.outputPass);
   }
 
   _rebuildEnvironmentIBL() {
@@ -414,21 +432,35 @@ export class SceneManager {
     this.quality = mode;
     const dpr = window.devicePixelRatio || 1;
     if (mode === 'ultra') {
-      this.renderer.setPixelRatio(Math.min(dpr, 1.65));
+      this._maxDpr = Math.min(dpr, 1.85);
+      this._currentDpr = this._maxDpr;
+      this.renderer.setPixelRatio(this._currentDpr);
       this.renderer.shadowMap.enabled = true;
-      this._shadowFrustum = 210;
+      this._baseShadowFrustum = 125;
+      this._shadowFrustum = 125;
       this.moonLight.shadow.mapSize.set(2048, 2048);
-      if (this.bloomPass) this.bloomPass.enabled = true;
+      if (this.bloomPass) this.bloomPass.enabled = !this._isTouch;
     } else if (mode === 'laptop') {
-      this.renderer.setPixelRatio(Math.min(dpr, 1.0));
+      this._maxDpr = Math.min(dpr, 1.0);
+      this._currentDpr = this._maxDpr;
+      this.renderer.setPixelRatio(this._currentDpr);
       this.renderer.shadowMap.enabled = false;
       if (this.bloomPass) this.bloomPass.enabled = false;
     } else {
-      this.renderer.setPixelRatio(Math.min(dpr, 1.25));
+      this._maxDpr = Math.min(dpr, this._isTouch ? 1.25 : 1.45);
+      this._currentDpr = this._maxDpr;
+      this.renderer.setPixelRatio(this._currentDpr);
       this.renderer.shadowMap.enabled = true;
-      this._shadowFrustum = 170;
-      this.moonLight.shadow.mapSize.set(1536, 1536);
-      if (this.bloomPass) this.bloomPass.enabled = true;
+      this._baseShadowFrustum = 110;
+      this._shadowFrustum = 110;
+      // Power-of-two shadow maps: 1024 on mobile, 2048 on desktop!
+      const sSize = this._isTouch ? 1024 : 2048;
+      this.moonLight.shadow.mapSize.set(sSize, sSize);
+      if (this.bloomPass) this.bloomPass.enabled = !this._isTouch;
+    }
+
+    if (this.skyMat?.uniforms?.uDirectOutput) {
+      this.skyMat.uniforms.uDirectOutput.value = mode === 'laptop' ? 1.0 : 0.0;
     }
 
     const d = this._shadowFrustum;
@@ -478,13 +510,25 @@ export class SceneManager {
     this.renderer.setSize(w, h, false);
     if (this.composer) {
       this.composer.setSize(w, h);
+      if (this.bloomPass) this.bloomPass.setSize(Math.max(1, w >> 1), Math.max(1, h >> 1));
     }
   }
 
-  _updateShadowAnchor(focusX, focusY, focusZ) {
+  _updateShadowAnchor(focusX, focusY, focusZ, desiredFrustum = this._baseShadowFrustum) {
     if (!this.renderer.shadowMap.enabled) return;
-    // Texel-snap shadow frustum center to eliminate directional shadow swimming!
-    const texelWorld = (this._shadowFrustum * 2) / 2048;
+    // Dynamically tighten shadow frustum for ground/surf roles (3-4x sharper contact shadows!) vs soaring Gull!
+    if (Math.abs(desiredFrustum - this._shadowFrustum) > 8) {
+      this._shadowFrustum = desiredFrustum;
+      const d = this._shadowFrustum;
+      this.moonLight.shadow.camera.left = -d;
+      this.moonLight.shadow.camera.right = d;
+      this.moonLight.shadow.camera.top = d;
+      this.moonLight.shadow.camera.bottom = -d;
+      this.moonLight.shadow.camera.updateProjectionMatrix();
+    }
+    // Texel-snap shadow frustum center using exact shadow mapSize.x (eliminates shadow swimming!)
+    const mapRes = Math.max(512, this.moonLight.shadow.mapSize.x || 2048);
+    const texelWorld = (this._shadowFrustum * 2) / mapRes;
     const sx = Math.round(focusX / texelWorld) * texelWorld;
     const sz = Math.round(focusZ / texelWorld) * texelWorld;
     this.moonLight.target.position.set(sx, focusY, sz);
@@ -504,8 +548,8 @@ export class SceneManager {
     const tx = Math.sin(time * 0.14) * 95;
     const tz = -155 + Math.cos(time * 0.11) * 45;
     const ty = getBeachHeight(tx, tz, layout) + 17 + Math.sin(time * 0.25) * 2.5;
-    this.camPos.lerp(new THREE.Vector3(tx, ty, tz), alpha);
-    this.camLook.lerp(new THREE.Vector3(Math.sin(time * 0.08) * 50, -3, 340), alpha);
+    this.camPos.lerp(this._tmpPos.set(tx, ty, tz), alpha);
+    this.camLook.lerp(this._tmpLook.set(Math.sin(time * 0.08) * 50, -3, 340), alpha);
     this.camera.position.copy(this.camPos);
     this.camera.up.set(0, 1, 0);
     this.camera.lookAt(this.camLook);
@@ -526,10 +570,10 @@ export class SceneManager {
     const camX = nx + Math.sin(time * 0.22) * 32;
     const camZ = nz - 54;
     const groundAtCam = layout ? getBeachHeight(camX, camZ, layout) : ny;
-    const targetPos = new THREE.Vector3(camX, Math.max(ny + 18, groundAtCam + 14), camZ);
-    const targetLook = new THREE.Vector3(nx, ny + 3.5, nz + 14);
-    this.camPos.lerp(targetPos, alpha);
-    this.camLook.lerp(targetLook, alpha);
+    this._tmpPos.set(camX, Math.max(ny + 18, groundAtCam + 14), camZ);
+    this._tmpLook.set(nx, ny + 3.5, nz + 14);
+    this.camPos.lerp(this._tmpPos, alpha);
+    this.camLook.lerp(this._tmpLook, alpha);
     this.camera.position.copy(this.camPos);
     this.camera.up.set(0, 1, 0);
     this.camera.lookAt(this.camLook);
@@ -566,13 +610,13 @@ export class SceneManager {
     if (spectating && spectatorTarget) {
       const aPos = 1 - Math.exp(-4.5 * safeDt);
       const aLook = 1 - Math.exp(-7.0 * safeDt);
-      const targetPos = new THREE.Vector3(
+      this._tmpPos.set(
         spectatorTarget.x - Math.sin(yaw) * 65,
         spectatorTarget.y + 42,
         spectatorTarget.z - Math.cos(yaw) * 65
       );
-      this.camPos.lerp(targetPos, aPos);
-      this.camLook.lerp(new THREE.Vector3(spectatorTarget.x, spectatorTarget.y + 4, spectatorTarget.z), aLook);
+      this.camPos.lerp(this._tmpPos, aPos);
+      this.camLook.lerp(this._tmpLook.set(spectatorTarget.x, spectatorTarget.y + 4, spectatorTarget.z), aLook);
       this.camera.position.copy(this.camPos);
       this.camera.up.set(0, 1, 0);
       this.camera.lookAt(this.camLook);
@@ -602,8 +646,8 @@ export class SceneManager {
 
     if (eggMode) {
       const a = 1 - Math.exp(-10 * safeDt);
-      this.camPos.lerp(new THREE.Vector3(eggPosX, eggPosY, eggPosZ), a);
-      this.camLook.lerp(new THREE.Vector3(eggLookX, eggLookY, eggLookZ), a);
+      this.camPos.lerp(this._tmpPos.set(eggPosX, eggPosY, eggPosZ), a);
+      this.camLook.lerp(this._tmpLook.set(eggLookX, eggLookY, eggLookZ), a);
       this.camera.position.set(this.camPos.x + jx, this.camPos.y + jy, this.camPos.z);
       this.camera.up.set(0, 1, 0);
       this.camera.lookAt(this.camLook);
@@ -640,23 +684,26 @@ export class SceneManager {
     let dist = isDivingTurtle ? 17.5 : 21.5;
     let height = isDivingTurtle ? 3.2 : 9.2;
     let lookAhead = isDivingTurtle ? 38 : 34;
+    if (actor.role === 'turtle' && !isDivingTurtle && this.camera.aspect > 1.8) {
+      lookAhead = 20;
+    }
 
     if (actor.role === 'seagull') {
       dist = actor.diving ? 40 : 48;
       height = actor.diving ? 14 : 20;
       lookAhead = 95;
     } else if (actor.role === 'crab') {
-      dist = actor.burrowed ? 8.5 : 27;
-      height = actor.burrowed ? 2.8 : 13.5;
-      lookAhead = 46;
+      dist = actor.burrowed ? 24 : 33;
+      height = actor.burrowed ? 15 : 19;
+      lookAhead = 28;
     } else if (actor.role === 'raccoon') {
-      dist = 36;
-      height = 21.0;
-      lookAhead = 56;
+      dist = 54;
+      height = 28;
+      lookAhead = 30;
     } else if (actor.role === 'shark') {
-      dist = isSubmergedShark ? 52 : 46;
+      dist = isSubmergedShark ? 60 : 57;
       height = isSubmergedShark ? 9.5 : 16.5;
-      lookAhead = 82;
+      lookAhead = 58;
     }
 
     const movingTurtle =
@@ -692,7 +739,7 @@ export class SceneManager {
     }
 
     if (!isSubmergedCam && !isBurrowedCrab && actor.role !== 'seagull') {
-      for (const frac of [0.35, 0.68]) {
+      for (const frac of CAM_PROBES) {
         const mx = actor.x + (desiredX - actor.x) * frac;
         const mz = actor.z + (desiredZ - actor.z) * frac;
         const mGround = getBeachHeight(mx, mz, layout) + 3.6;
@@ -753,17 +800,38 @@ export class SceneManager {
       this.scene.fog.color.copy(this._airFogColor).lerp(this._uwFogColor, uw);
     }
 
-    // For flying Gull, project shadow frustum onto the beach AHEAD so swarm & terrain cast crisp shadows!
+    // For flying Gull, widen shadow frustum onto beach AHEAD; for ground/surf roles keep crisp tight contact shadows!
     if (actor.role === 'seagull') {
       const sx = actor.x + Math.sin(yaw) * 95;
       const sz = actor.z + Math.cos(yaw) * 95;
-      this._updateShadowAnchor(sx, getBeachHeight(sx, sz, layout), sz);
+      this._updateShadowAnchor(sx, getBeachHeight(sx, sz, layout), sz, 165);
     } else {
-      this._updateShadowAnchor(actor.x, actor.y, actor.z + (actor.role === 'turtle' ? 24 : 0));
+      this._updateShadowAnchor(actor.x, actor.y, actor.z + (actor.role === 'turtle' ? 24 : 0), this._baseShadowFrustum);
     }
   }
 
-  render(time = 0) {
+  render(time = 0, dt = 0) {
+    // Smooth adaptive DPR controller: keeps mobile & integrated GPUs locked near 60 FPS!
+    if (dt > 0 && dt < 0.25 && this.quality !== 'laptop') {
+      this._adaptiveFrames++;
+      this._adaptiveTime += dt;
+      if (this._adaptiveTime >= 1.6) {
+        const avgFps = this._adaptiveFrames / this._adaptiveTime;
+        this._adaptiveFrames = 0;
+        this._adaptiveTime = 0;
+        let nextDpr = this._currentDpr;
+        if (avgFps < 48 && this._currentDpr > 0.78) {
+          nextDpr = Math.max(0.75, Math.round((this._currentDpr - 0.1) * 100) / 100);
+        } else if (avgFps > 57 && this._currentDpr < this._maxDpr - 0.02) {
+          nextDpr = Math.min(this._maxDpr, Math.round((this._currentDpr + 0.08) * 100) / 100);
+        }
+        if (Math.abs(nextDpr - this._currentDpr) >= 0.05) {
+          this._currentDpr = nextDpr;
+          this.renderer.setPixelRatio(this._currentDpr);
+          this.resize();
+        }
+      }
+    }
     if (this.skyMat?.uniforms?.uUnderwater) {
       this.skyMat.uniforms.uUnderwater.value = this.underwaterBlend;
     }

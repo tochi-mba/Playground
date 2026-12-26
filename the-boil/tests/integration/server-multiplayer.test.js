@@ -129,3 +129,47 @@ describe('Integration: real Express 5 + Socket.IO LAN server & 3-client match fl
     }
   });
 });
+
+it('restricts public invites to the local host, shares one tunnel and cleans up on leave', async () => {
+  const tunnels = [];
+  const server = createBoilServer({
+    httpPort: 0,
+    enableHttps: false,
+    openTunnel: async (origin, signal) => {
+      tunnels.push({ origin, signal });
+      return 'https://test.trycloudflare.com';
+    },
+  });
+  const { httpPort } = await server.listen('127.0.0.1');
+  const origin = 'http://127.0.0.1:' + httpPort;
+  const connect = headers => ioc(origin, { transports: ['websocket'], extraHeaders: { Origin: origin, ...headers } });
+  const host = connect();
+  const guest = connect();
+  const forwarded = connect({ 'X-Forwarded-For': '192.0.2.1' });
+  const invite = (socket, enabled = true) => socket.timeout(2500).emitWithAck('hotel_wifi', { enabled });
+  try {
+    const { code } = await host.timeout(2500).emitWithAck('create_room', { name: 'Host' });
+    await guest.timeout(2500).emitWithAck('join_room', { name: 'Guest', code, clientVersion: PROTOCOL_VERSION });
+    await forwarded.timeout(2500).emitWithAck('create_room', { name: 'Other' });
+    assert.ok((await invite(guest)).error);
+    assert.ok((await invite(forwarded)).error);
+    assert.equal(tunnels.length, 0);
+    const [first, second] = await Promise.all([invite(host), invite(host)]);
+    assert.equal(first.url, 'https://test.trycloudflare.com/?join=' + code);
+    assert.match(first.qr, /^data:image\/png;base64,/);
+    assert.deepEqual(first, second);
+    assert.equal(tunnels.length, 1);
+    assert.equal(tunnels[0].origin, origin);
+    assert.ok((await invite(guest, false)).error);
+    assert.equal(tunnels[0].signal.aborted, false);
+    assert.ok((await invite(host, false)).stopped);
+    assert.equal(tunnels[0].signal.aborted, true);
+    await invite(host);
+    host.emit('leave_room');
+    await host.timeout(2500).emitWithAck('get_rooms', {});
+    assert.equal(tunnels[1].signal.aborted, true);
+  } finally {
+    for (const client of [host, guest, forwarded]) client.close();
+    await server.close();
+  }
+});

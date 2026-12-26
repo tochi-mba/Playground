@@ -161,3 +161,88 @@ test.describe('THE BOIL — Real Browser WebGL2 & Multiplayer E2E Suite', () => 
     }
   });
 });
+
+test.describe('Landscape phone controls', () => {
+  test.use({ viewport: { width: 812, height: 375 }, hasTouch: true, isMobile: true });
+
+  test('small phone menus and field guide fit and show touch instructions', async ({ page }) => {
+    await page.setViewportSize({ width: 667, height: 320 });
+    await page.goto(APP_URL);
+    for (const button of ['btn-host', 'btn-join', 'btn-solo', 'btn-settings', 'btn-field-guide']) {
+      await expect(page.locator('#' + button)).toBeInViewport({ ratio: 1 });
+    }
+    await page.tap('#btn-field-guide');
+    await expect(page.locator('#field-guide-grid')).toContainText('Hold Dive and tap Lunge');
+    await expect(page.locator('#field-guide-grid')).not.toContainText('LMB');
+    await page.tap('[data-close="modal-guide"]');
+    await page.tap('#btn-solo');
+    await expect(page.locator('[data-solo-role="shark"]')).toBeInViewport({ ratio: 1 });
+    await page.setViewportSize({ width: 375, height: 812 });
+    await page.goto('/?join=AB12');
+    await expect(page.locator('#join-code-input')).toHaveValue('AB12');
+    await expect(page.locator('#btn-join-submit')).toBeInViewport({ ratio: 1 });
+  });
+
+  for (const role of ['seagull', 'crab', 'raccoon', 'shark']) {
+    test(role + ' can use its ability and attack on touch', async ({ page }) => {
+      await page.goto(APP_URL);
+      await page.tap('#btn-solo');
+      await page.tap('[data-solo-role="' + role + '"]');
+      await expect(page.locator('#touch-controls')).toBeVisible();
+      await expect(page.locator('#tbtn-tuck')).toBeHidden();
+      await expect(page.locator('#tbtn-primary')).toBeInViewport({ ratio: 1 });
+      await page.tap('#tbtn-blend');
+      await expect.poll(() => page.evaluate(() => window.__BOIL_APP__.myActor.abilityCd)).toBeGreaterThan(0);
+      if (role === 'seagull') await page.evaluate(() => {
+        window.snatches = 0;
+        window.__BOIL_APP__.socket.onAnyOutgoing((event, action) => {
+          if (event === 'player_action' && action?.type === 'grab_attempt') window.snatches++;
+        });
+      });
+      const box = await page.locator('#tbtn-primary').boundingBox();
+      const session = await page.context().newCDPSession(page);
+      await session.send('Input.dispatchTouchEvent', {
+        type: 'touchStart', touchPoints: [{ x: box.x + 26, y: box.y + 26 }],
+      });
+      await expect.poll(() => page.evaluate(() => window.__BOIL_APP__.input.touchButtons.attack)).toBe(true);
+      if (role === 'seagull') await expect.poll(() => page.evaluate(() => window.snatches)).toBe(1);
+      await session.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] });
+      await expect.poll(() => page.evaluate(() => window.__BOIL_APP__.input.touchButtons.attack)).toBe(false);
+      if (role === 'seagull') expect(await page.evaluate(() => window.snatches)).toBe(1);
+    });
+  }
+
+  test('floating stick, simultaneous look, cancellation and rotation', async ({ page }) => {
+    await page.goto(APP_URL);
+    await expect(page.locator('#btn-join')).toBeInViewport({ ratio: 1 });
+    await page.tap('#btn-solo');
+    await page.tap('[data-solo-role="turtle"]');
+    await expect(page.locator('#egg-prompt')).toBeVisible();
+    for (let i = 0; i < 7; i++) await page.touchscreen.tap(280, 180);
+    await expect(page.locator('#touch-controls')).toBeVisible();
+    const session = await page.context().newCDPSession(page);
+    const touch = (type, ...touchPoints) => session.send('Input.dispatchTouchEvent', { type, touchPoints });
+    const input = () => page.evaluate(() => {
+      const { touchMove, touchLook } = window.__BOIL_APP__.input;
+      return [touchMove.active, touchMove.sprint, touchLook.active];
+    });
+    await touch('touchStart', { x: 310, y: 178, id: 1 }, { x: 527, y: 163, id: 2 });
+    await expect.poll(input).toEqual([true, false, true]);
+    const stick = await page.locator('#touch-joystick').boundingBox();
+    expect(stick.x + stick.width / 2).toBeCloseTo(310);
+    await touch('touchMove', { x: 310, y: 99, id: 1 }, { x: 590, y: 167, id: 2 });
+    await expect.poll(input).toEqual([true, true, true]);
+    expect(await page.evaluate(() => window.__BOIL_APP__.input.yaw)).toBeLessThan(0);
+    await touch('touchCancel');
+    await expect.poll(input).toEqual([false, false, false]);
+    await touch('touchStart', { x: 45, y: 143, id: 3 });
+    await expect.poll(input).toEqual([true, false, false]);
+    await touch('touchEnd');
+    await expect.poll(input).toEqual([false, false, false]);
+    await page.setViewportSize({ width: 375, height: 812 });
+    await expect(page.locator('.rotate-tip')).toBeVisible();
+    await page.setViewportSize({ width: 667, height: 375 });
+    await expect(page.locator('.rotate-tip')).toBeHidden();
+    await expect(page.locator('#tbtn-primary')).toBeInViewport({ ratio: 1 });
+  });
+});

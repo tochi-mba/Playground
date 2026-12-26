@@ -34,6 +34,7 @@ When the server starts, it prints two URLs on your local Wi-Fi:
 6. Hit **Ready Up**, then Host clicks **Hatch!**
 
 ### Wi-Fi Troubleshooting
+- **Hotel Wi-Fi** — Host from `http://localhost:3000`, then tap **Hotel Wi-Fi** in the lobby. Share the updated QR or use **Copy link**. The public tunnel closes when the host leaves or disconnects. For a terminal-managed tunnel, run `npm run start:hotel` from `the-boil` after building the game. It reuses a running game on port 3000 or starts one, then prints a temporary public HTTPS link. Share the link and the Beach Code with your party. Keep the terminal open while you play and press Ctrl+C to close the tunnel. This requires `cloudflared` (on Windows, install it with `winget install --id Cloudflare.cloudflared --exact`).
 - **Dorm / Hotel / Guest Wi-Fi ("AP Isolation"):** If phones scan the QR and fail to load, the router blocks device-to-device traffic. Turn on a **Windows Laptop Mobile Hotspot** or **Android Hotspot** (iOS Personal Hotspot caps at ~5 Wi-Fi clients and needs cell service).
 - **Windows Firewall:** If Windows treats your Wi-Fi as a *Public* network, allow Node.js on both Private and Public networks when prompted.
 - **VPNs / Docker / WSL2:** Use the network interface dropdown right under the QR code in The Nest Lobby to pick your real Wi-Fi/Ethernet IP.
@@ -45,8 +46,8 @@ When the server starts, it prints two URLs on your local Wi-Fi:
 | Action | Laptop (KB + Mouse) | Trackpad-Only Mode | Controller (Xbox / PS / Switch) | Phone |
 | :--- | :--- | :--- | :--- | :--- |
 | **Hatch Egg** | Mash `Space` / Wiggle | Mash `Space` | `A` / `Cross` | Tap Screen |
-| **Move / Steer** | `WASD` + Mouse Look | `W/S` Move, `A/D` Steer, `Q/E` Orbit | Left Stick / Right Stick | Left Joystick / Right-side Drag / Gyro |
-| **Sprint / Lunge** | Hold `Shift` | Hold `Shift` | `R2` / `RT` | Push stick past 85% / Sprint btn |
+| **Move / Steer** | `WASD` + Mouse Look | `W/S` Move, `A/D` Steer, `Q/E` Orbit | Left Stick / Right Stick | Drag anywhere on the left / drag right to look / gyro |
+| **Sprint / Lunge** | Hold `Shift` | Hold `Shift` | `R2` / `RT` | Push stick past 92% / Sprint btn |
 | **Act Like AI (Blend)** | Hold `F` | Hold `F` | `L1` / `LB` | `AI CAMO` btn |
 | **Tuck / Play Dead** | Hold `C` / `Ctrl` | Hold `C` | `B` / `Circle` | `TUCK` btn |
 | **Flip Friend / Surf Swap / Flush Cover** | `E` | `E` | `X` / `Square` | `FLIP / USE` btn |

@@ -72,7 +72,6 @@ export class RoomManager {
       couchMode: Boolean(overrides.couchMode),
       softCrab: Boolean(overrides.softCrab),
       chaosMode: overrides.chaosMode !== false,
-      friendTags: overrides.friendTags === 'off' ? 'off' : overrides.friendTags === 'on' ? 'on' : 'close',
     };
   }
 

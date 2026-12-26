@@ -265,8 +265,8 @@ def build_hatchlings():
     clear_scene()
     mat = make_pbr_material("TurtleHatchlingMat", roughness=0.42, metallic=0.04, use_vertex_color=True, coat=0.35)
 
-    carapace = create_mesh_object("Carapace", *_build_hatchling_carapace(24, 24), material=mat, pivot_three=(0.0, 0.0, 0.0))
-    head = create_mesh_object("Head", *_build_hatchling_head(14, 14, True), material=mat, pivot_three=(0.0, 0.72, 1.38))
+    carapace = create_mesh_object("Carapace", *_build_hatchling_carapace(56, 48), material=mat, pivot_three=(0.0, 0.0, 0.0))
+    head = create_mesh_object("Head", *_build_hatchling_head(24, 20, True), material=mat, pivot_three=(0.0, 0.72, 1.38))
     fl = create_mesh_object("FlipperFL", *_build_hatchling_front_flipper(-1.0, 14, 12), material=mat, pivot_three=(-1.00, 0.54, 0.86))
     fr = create_mesh_object("FlipperFR", *_build_hatchling_front_flipper(1.0, 14, 12), material=mat, pivot_three=(1.00, 0.54, 0.86))
     rl = create_mesh_object("FlipperRL", *_build_hatchling_rear_flipper(-1.0, 10, 10), material=mat, pivot_three=(-0.68, 0.44, -1.24))

@@ -7,6 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "start": "node server/index.js",
+    "start:hotel": "node server/start-hotel.js",
     "test": "node --import ./tests/helpers/shared-alias.js --test tests/unit/*.test.js tests/integration/*.test.js",
     "test:unit": "node --import ./tests/helpers/shared-alias.js --test tests/unit/*.test.js",
     "test:integration": "node --import ./tests/helpers/shared-alias.js --test tests/integration/*.test.js",

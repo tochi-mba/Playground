@@ -1,3 +1,4 @@
+import { startHotelTunnel } from './hotelTunnel.js';
 import http from 'node:http';
 import https from 'node:https';
 import os from 'node:os';
@@ -47,6 +48,7 @@ export function createBoilServer({
   enableHttps = process.env.ENABLE_HTTPS !== '0',
   distDir = DEFAULT_DIST_DIR,
   certDir = undefined,
+  openTunnel = startHotelTunnel,
 } = {}) {
   const app = express();
   app.use(express.json());
@@ -160,12 +162,65 @@ export function createBoilServer({
     });
   }
 
+  let hotel;
+  function stopHotel() {
+    hotel?.controller.abort();
+    hotel = null;
+  }
+
   io.on('connection', (socket) => {
     voiceSignaling.attachSocket(socket);
+    socket.on('disconnecting', () => {
+      if (hotel?.room.hostId === socket.id) stopHotel();
+    });
+
+    socket.on('hotel_wifi', async (request, cb) => {
+      if (typeof cb !== 'function') return;
+      const room = roomManager.rooms.get(roomManager.socketToRoom.get(socket.id));
+      const { address, headers } = socket.handshake;
+      const local = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(address);
+      const protocol = socket.handshake.secure ? 'https' : 'http';
+      if (!local || headers['x-forwarded-for'] || headers['cf-connecting-ip'] ||
+          !/^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(headers.host) ||
+          headers.origin !== protocol + '://' + headers.host || room?.hostId !== socket.id) {
+        return cb({ error: 'Open the game on localhost as the beach host.' });
+      }
+      if (hotel && hotel.room !== room) return cb({ error: 'Another beach is using Hotel Wi-Fi.' });
+      if (!request?.enabled) {
+        stopHotel();
+        return cb({ stopped: true });
+      }
+      if (!hotel) {
+        const controller = new AbortController();
+        const current = { room, controller };
+        hotel = current;
+        current.ready = openTunnel('http://127.0.0.1:' + actualHttpPort(), controller.signal, () => {
+          if (hotel !== current) return;
+          hotel = null;
+          io.to(room.hostId).emit('hotel_closed');
+        });
+      }
+      const current = hotel;
+      try {
+        const url = (await current.ready) + '/?join=' + encodeURIComponent(room.code);
+        const qr = await QRCode.toDataURL(url, { width: 384, margin: 4 });
+        if (hotel !== current) return cb({ stopped: true });
+        cb({ url, qr });
+      } catch (error) {
+        if (hotel === current) stopHotel();
+        cb({ error: error.message });
+      }
+    });
 
     socket.on('get_lan_info', async (payload, cb) => {
       if (typeof cb !== 'function') return;
       try {
+        if (hotel && roomManager.socketToRoom.get(socket.id) === hotel.room.code &&
+            socket.handshake.headers.host?.endsWith('.trycloudflare.com')) {
+          const current = hotel;
+          const url = (await current.ready) + '/?join=' + encodeURIComponent(current.room.code);
+          return cb({ publicInvite: { url, qr: await QRCode.toDataURL(url, { width: 384 }) } });
+        }
         cb(await buildLanInfo(payload?.ip, payload?.room));
       } catch (err) {
         cb({ error: err.message });
@@ -200,7 +255,10 @@ export function createBoilServer({
       }
     });
 
-    socket.on('leave_room', () => roomManager.leaveRoom(socket));
+    socket.on('leave_room', () => {
+      if (hotel?.room.hostId === socket.id) stopHotel();
+      roomManager.leaveRoom(socket);
+    });
     socket.on('update_settings', (patch) => roomManager.updateSettings(socket, patch));
     socket.on('update_player', (patch) => roomManager.updatePlayerLobby(socket, patch));
 
@@ -243,6 +301,7 @@ export function createBoilServer({
   }
 
   async function close() {
+    stopHotel();
     for (const room of Array.from(roomManager.rooms.values())) {
       if (room.sim) room.sim.stop();
       for (const p of room.players.values()) {

@@ -1,4 +1,4 @@
-import { BALANCE, ROLES, TURTLE_STATE, WORLD } from '../../shared/constants.js';
+import { BALANCE, CARRY_PROFILES, ROLES, TURTLE_STATE, WORLD } from '../../shared/constants.js';
 import {
   clamp,
   getBeachHeight,
@@ -22,33 +22,70 @@ export function completeHatch(sim, a) {
   );
 }
 
-export function tryEscapeCarry(sim, victim) {
-  victim.carryStruggle = Math.min(1, victim.carryStruggle + 1 / BALANCE.CARRY_STRUGGLE_TAPS);
-  if (victim.carryStruggle >= 1) {
-    for (const pred of sim.players.values()) {
-      if (pred.carryingId === victim.turtleId) {
-        pred.carryingId = -1;
-        pred.carryingIsHuman = false;
-        pred.carryTimer = 0;
-        pred.eatLockTimer = 1.8;
+export function tryEscapeCarry(sim, victim, bonusAmount = 0) {
+  // Find active carrier (human predator or AI predator) to apply per-species escape difficulty & lockdown modifiers!
+  let carrier = null;
+  let aiCarrier = null;
+  for (const pred of sim.players.values()) {
+    if (pred.carryingId === victim.turtleId) {
+      carrier = pred;
+      break;
+    }
+  }
+  if (!carrier) {
+    for (const ai of sim.aiPredators) {
+      if (ai.carryingId === victim.turtleId) {
+        aiCarrier = ai;
         break;
       }
     }
-    for (const ai of sim.aiPredators) {
-      if (ai.carryingId === victim.turtleId) {
-        ai.carryingId = -1;
-        ai.carryTimer = 0;
-        ai.state = 'retreat';
-        ai.timer = 3.0;
-        ai.eatLock = 2.4;
-        break;
-      }
+  }
+
+  const role = carrier?.role || aiCarrier?.role || ROLES.SEAGULL;
+  const profile = CARRY_PROFILES[role] || CARRY_PROFILES.seagull;
+  let tapGain = bonusAmount > 0 ? bonusAmount : 1 / profile.tapsToEscape;
+
+  // Predator counterplay modifiers: Gull climbing high or Shark dragging deep underwater makes escape harder!
+  if (carrier) {
+    if (carrier.role === ROLES.SEAGULL) {
+      const surfY = Math.max(
+        getBeachHeight(carrier.x, carrier.z, sim.layout),
+        getWaterHeight(carrier.x, carrier.z, sim.matchTime, sim.layout)
+      );
+      const agl = carrier.y - surfY;
+      if (agl > 65) tapGain *= 0.68;
+      else if (agl < 32) tapGain *= 1.18;
+    } else if (carrier.role === ROLES.SHARK && carrier.submerged) {
+      tapGain *= 0.65;
+    }
+  }
+
+  victim.carryStruggle = Math.min(1, victim.carryStruggle + tapGain);
+  if (carrier) carrier.preyStruggle = victim.carryStruggle;
+
+  if (victim.carryStruggle >= 1) {
+    if (carrier) {
+      carrier.carryingId = -1;
+      carrier.carryingIsHuman = false;
+      carrier.carryTimer = 0;
+      carrier.preyStruggle = 0;
+      carrier.eatLockTimer = 1.8;
+    }
+    if (aiCarrier) {
+      aiCarrier.carryingId = -1;
+      aiCarrier.carryTimer = 0;
+      aiCarrier.aiCarryStruggle = 0;
+      aiCarrier.state = 'retreat';
+      aiCarrier.timer = 3.0;
+      aiCarrier.eatLock = 2.4;
     }
     const waveEsc = getWaveState(sim.matchTime, victim.x);
     const inWater = victim.z >= waveEsc.swashZ + 20;
     victim.state = inWater ? TURTLE_STATE.SWIM : TURTLE_STATE.CRAWL;
     victim.carryStruggle = 0;
-    victim.grabImmunity = 2.1;
+    victim.carryByRole = null;
+    victim.grabImmunity = 2.2;
+    victim.stamina = Math.min(100, victim.stamina + 28);
     victim.y = inWater
       ? Math.max(
           getBeachHeight(victim.x, victim.z, sim.layout) + 0.5,
@@ -57,13 +94,14 @@ export function tryEscapeCarry(sim, victim) {
       : getBeachHeight(victim.x, victim.z, sim.layout) + 0.4;
     if (victim.turtleId >= 0) sim.swarm.state[victim.turtleId] = victim.state;
     sim._emitSafeGameEvent(
-      { type: 'carry_escaped', victimId: victim.id, x: victim.x, z: victim.z },
-      { type: 'carry_escaped', x: victim.x, z: victim.z }
+      { type: 'carry_escaped', victimId: victim.id, role, x: victim.x, z: victim.z },
+      { type: 'carry_escaped', role, x: victim.x, z: victim.z }
     );
   }
 }
 
 export function stepTurtlePlayer(sim, a, dt) {
+  a.drafting = false;
   if (a.state === TURTLE_STATE.CARRIED) {
     if (Math.abs(a.input.rockSide) > 0.25) {
       a.carryStruggle = Math.min(0.95, a.carryStruggle + dt * 0.12);
@@ -172,6 +210,9 @@ export function stepTurtlePlayer(sim, a, dt) {
   const canSprint = a.input.sprint && !a.sprintExhausted && !a.input.tuck && !a.input.blend;
   const wantDive = inSurf && a.input.dive && a.diveOxygen > 0.12 && !a.input.tuck;
 
+  a.drafting = canSprint && !wantDive && speedMag > 0.05 && a.turtleId >= 0 &&
+    sim.swarm.countNearbyPeers(a.turtleId, 20, 2) >= 2;
+  const sprintCost = a.drafting ? 0.7 : 1;
   let baseSpeed = BALANCE.TURTLE_CRAWL_SPEED;
   if (a.input.tuck) {
     baseSpeed = 0;
@@ -187,14 +228,14 @@ export function stepTurtlePlayer(sim, a, dt) {
     baseSpeed *= BALANCE.TURTLE_SURF_MULT;
     if (canSprint && speedMag > 0.05) {
       baseSpeed *= 1.18;
-      a.stamina = Math.max(0, a.stamina - dt * 24);
+      a.stamina = Math.max(0, a.stamina - dt * 24 * sprintCost);
     } else {
       a.stamina = Math.min(100, a.stamina + dt * 11);
     }
     a.state = TURTLE_STATE.SWIM;
   } else if (canSprint && speedMag > 0.05) {
     baseSpeed *= BALANCE.TURTLE_SPRINT_MULT;
-    a.stamina = Math.max(0, a.stamina - dt * 30);
+    a.stamina = Math.max(0, a.stamina - dt * 30 * sprintCost);
     a.diveOxygen = Math.min(BALANCE.MAX_DIVE_SEC, a.diveOxygen + dt * 1.2);
     a.state = TURTLE_STATE.SPRINT;
   } else {
@@ -219,8 +260,9 @@ export function stepTurtlePlayer(sim, a, dt) {
   const camYaw = a.input.yaw || 0;
   const fx = Math.sin(camYaw);
   const fz = Math.cos(camYaw);
-  const rx = Math.cos(camYaw);
-  const rz = -Math.sin(camYaw);
+  // Camera forward is +Z at yaw zero. Screen right is forward cross world up.
+  const rx = -Math.cos(camYaw);
+  const rz = Math.sin(camYaw);
   const wx = isAutopilot ? 0 : fx * mz + rx * mx;
   const wz = isAutopilot ? 1 : fz * mz + rz * mx;
   const wLen = Math.hypot(wx, wz);

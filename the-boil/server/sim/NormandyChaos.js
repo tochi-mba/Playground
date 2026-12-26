@@ -42,6 +42,7 @@ export function detonateBlast(sim, bx, bz, radius, kind = 'mine', mineId = -1) {
   const by = getBeachHeight(bx, bz, sim.layout) + 0.5;
   sim.swarm.applyScatterImpulse(bx, bz, radius * 2.2, 105);
 
+  const casualties = [];
   const lethalR = radius * 0.52;
   const flipR = radius * 1.45;
   const lethalR2 = lethalR * lethalR;
@@ -71,7 +72,7 @@ export function detonateBlast(sim, bx, bz, radius, kind = 'mine', mineId = -1) {
           v.stats.caughtAtSec = Math.round(sim.matchTime);
           sim.swarm.markDead(i);
           sim.io.to(sim.room.code).emit('game_event', {
-            type: 'human_eliminated',
+            type: 'human_eliminated', x: v.x, y: v.y, z: v.z,
             predatorId: kind,
             predatorName: kind === 'mine' ? 'Coastal Beach Mine' : 'Offshore Artillery',
             victimId: v.id,
@@ -91,6 +92,7 @@ export function detonateBlast(sim, bx, bz, radius, kind = 'mine', mineId = -1) {
     } else if (d2 < lethalR2) {
       sim.swarm.markDead(i);
       sim.aiDead++;
+      if (casualties.length < 6) casualties.push({ x: sim.swarm.x[i], z: sim.swarm.z[i] });
     } else if (i % 2 === 0) {
       sim.swarm.state[i] = TURTLE_STATE.FLIPPED;
       sim.swarm.timer[i] = 2.0 + (i % 4) * 0.4;
@@ -132,6 +134,7 @@ export function detonateBlast(sim, bx, bz, radius, kind = 'mine', mineId = -1) {
   sim.io.to(sim.room.code).emit('game_event', {
     type: kind === 'mine' ? 'mine_exploded' : 'artillery_exploded',
     id: mineId,
+    casualties,
     x: bx,
     y: by,
     z: bz,

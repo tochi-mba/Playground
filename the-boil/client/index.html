@@ -114,7 +114,7 @@
           <button class="btn-icon" data-close="modal-join" aria-label="Close">×</button>
         </div>
         <div class="join-code-box">
-          <label for="join-code-input" class="field-label">4-Letter Beach Code</label>
+          <label for="join-code-input" class="field-label">4-Character Beach Code</label>
           <div class="join-input-row">
             <input
               id="join-code-input"
@@ -219,16 +219,19 @@
           <!-- Right: QR Code LAN Invite + Live Mic Check -->
           <div class="lobby-col glass-panel">
             <div class="section-head">
-              <h3>Scan to Join on Wi-Fi</h3>
+              <h3>Scan to join</h3>
               <div class="qr-toggle">
                 <button id="qr-mode-https" class="mini-tab active">HTTPS (Mic)</button>
                 <button id="qr-mode-http" class="mini-tab">HTTP</button>
               </div>
             </div>
+            <button id="hotel-wifi" class="btn btn-secondary hidden" aria-pressed="false">Hotel Wi-Fi</button>
+            <p id="hotel-status" class="muted-copy" role="status"></p>
             <div class="qr-card">
-              <img id="lan-qr-img" alt="QR code to join this LAN beach" />
+              <img id="lan-qr-img" alt="Scan to join this beach" />
               <div class="qr-meta">
                 <p id="lan-url-text" class="mono-url">Loading LAN IP...</p>
+                <button id="copy-invite" class="btn-link hidden">Copy link</button>
                 <select id="lan-iface-select" aria-label="Choose network interface"></select>
                 <p id="lan-tip-text" class="muted-copy"></p>
               </div>
@@ -273,6 +276,7 @@
 
     <!-- SCREEN 3: IN-GAME HUD -->
     <section id="hud" class="hud hidden">
+      <div class="rotate-tip">Turn your phone sideways to play</div>
       <!-- Top Match Bar -->
       <div class="hud-top">
         <div class="hud-pill">
@@ -289,6 +293,7 @@
           </span>
         </div>
         <div class="hud-top-right">
+          <button id="btn-landscape" class="btn-hud-sm hidden">Full screen</button>
           <button id="btn-hud-sound" class="btn-hud-sm" aria-label="Toggle mute">SFX</button>
           <button id="btn-hud-settings" class="btn-hud-sm" aria-label="Open settings">Menu</button>
         </div>
@@ -301,7 +306,8 @@
       <div id="egg-prompt" class="egg-prompt hidden">
         <p class="egg-kicker">UNDERGROUND · NEST CLUTCH</p>
         <h3>Crack Your Shell</h3>
-        <p>Mash <kbd>Space</kbd>, wiggle, tap screen, or chirp into mic to hatch with your friends.</p>
+        <p class="touch-hatch">Tap repeatedly to hatch</p>
+        <p class="key-hatch">Mash <kbd>Space</kbd>, wiggle, tap screen, or chirp into mic to hatch with your friends.</p>
         <div class="egg-bar"><div id="egg-bar-fill"></div></div>
       </div>
 
@@ -322,7 +328,7 @@
         <!-- Turtle Meters -->
         <div id="hud-turtle-meters" class="hud-meters">
           <div class="meter-row">
-            <span>STAMINA</span>
+            <span id="stamina-label">STAMINA</span>
             <div class="meter-track"><div id="bar-stamina" class="meter-fill"></div></div>
           </div>
           <div class="meter-row">
@@ -367,9 +373,13 @@
       <!-- Desktop Key Legend (Compact) -->
       <div id="hud-controls-legend" class="hud-controls-legend"></div>
 
+      <div id="turtle-tags"></div>
       <!-- Spectator Bar -->
       <div id="spectator-bar" class="spectator-bar hidden">
         <span id="spectator-label">SPECTATING · OCEAN SPIRIT</span>
+        <select id="watch-player" aria-label="Watch a player">
+          <option value="">Beach overview</option>
+        </select>
         <button id="btn-spirit-chirp" class="btn btn-secondary btn-sm">Fake Chirp (15s)</button>
         <button id="btn-return-lobby" class="btn btn-ghost btn-sm">Return to Nest</button>
       </div>
@@ -428,10 +438,10 @@
         </div>
         <div class="settings-list">
           <div class="setting-pair">
-            <label for="opt-quality" class="field-label">Graphics Preset (Anti-Wallhack: cover never culled)</label>
+            <label for="opt-quality" class="field-label">Graphics quality</label>
             <select id="opt-quality">
               <option value="ultra">Ultra (High-DPI + Full Shadows)</option>
-              <option value="balanced" selected>Balanced (60 FPS Desktop)</option>
+              <option value="balanced" selected>Balanced</option>
               <option value="laptop">Laptop / Mobile (Max Battery)</option>
             </select>
           </div>
@@ -453,7 +463,7 @@
           </div>
           <label class="toggle-line">
             <input type="checkbox" id="opt-trackpad" />
-            <span>100% Trackpad-Only Mode (A/D steer, Q/E look, no mouse needed)</span>
+            <span>Trackpad mode (A/D steer, Q/E look, no mouse needed)</span>
           </label>
           <label class="toggle-line">
             <input type="checkbox" id="opt-soft-crab" />
@@ -461,7 +471,7 @@
           </label>
           <label class="toggle-line">
             <input type="checkbox" id="opt-sound-radar" checked />
-            <span>Visual Sound Radar & Closed Captions (Deaf / HoH parity)</span>
+            <span>Sound radar and captions</span>
           </label>
           <button id="btn-recenter-gyro" class="btn btn-ghost btn-sm">Recenter Phone Gyroscope</button>
           <button id="btn-settings-leave" class="btn btn-ghost btn-sm">Return to Main Menu</button>

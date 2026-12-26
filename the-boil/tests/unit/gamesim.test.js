@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { ROLES, MODES, TURTLE_STATE, BALANCE, WORLD } from '../../shared/constants.js';
+import { ROLES, MODES, TURTLE_STATE, BALANCE, CARRY_PROFILES, WORLD } from '../../shared/constants.js';
 import { getBeachHeight, getWaterHeight } from '../../shared/terrain.js';
 import { GameSim } from '../../server/GameSim.js';
 
@@ -415,5 +415,297 @@ describe('server/GameSim.js — biomechanics, combat, AI, anti-ESP & lifecycle',
     const wy = getWaterHeight(s.x, s.z, sSim.matchTime, sSim.layout);
     assert.ok(s.y < wy - 7.5, `Submerged shark must dive deep beneath wave surface (y=${s.y}, water=${wy})`);
     sSim.stop();
+  });
+});
+
+describe('Role controls and combat regressions', () => {
+  for (const role of [ROLES.TURTLE, ROLES.CRAB, ROLES.RACCOON, ROLES.SEAGULL, ROLES.SHARK]) {
+    it(role + ' moves or steers to screen right at zero camera yaw', () => {
+      const { io } = createCapturingIo();
+      const room = makeRoom([{ id: 'p', name: 'Player', assignedRole: role }]);
+      const sim = new GameSim({ io, room, seed: 321, onMatchEnd: () => {} });
+      const actor = sim.players.get('p');
+      if (role === ROLES.CRAB) {
+        assert.ok(sim.layout.burrows.every(b => Math.hypot(b.x - actor.x, b.z - actor.z) > b.radius));
+        assert.ok(sim.aiPredators.filter(ai => ai.role === role)
+          .every(ai => Math.hypot(ai.x - actor.x, ai.z - actor.z) > 24));
+      }
+      Object.assign(actor, { x: 0, z: role === ROLES.SHARK ? 350 : -310, yaw: 0 });
+      if (role === ROLES.TURTLE) {
+        actor.state = TURTLE_STATE.CRAWL;
+        actor.eggProgress = 1;
+      }
+      sim.receiveInput('p', { moveX: 1, moveZ: 0, yaw: 0 });
+      for (let tick = 0; tick < 12; tick++) sim.stepTick(1 / 30);
+      assert.ok(actor.x < 0, 'Expected negative world X when the camera looks down +Z');
+      sim.stop();
+    });
+  }
+
+  it('keeps recently freed players alive during grab immunity', () => {
+    const { io } = createCapturingIo();
+    const room = makeRoom([
+      { id: 'hunter', name: 'Hunter', assignedRole: ROLES.CRAB },
+      { id: 'player', name: 'Player', assignedRole: ROLES.TURTLE },
+    ]);
+    const sim = new GameSim({ io, room, seed: 142, onMatchEnd: () => {} });
+    const crab = sim.players.get('hunter');
+    const player = sim.players.get('player');
+    sim.matchTime = 10;
+    Object.assign(crab, { x: 0, z: 0, yaw: 0 });
+    Object.assign(player, { x: 0, z: 15, state: TURTLE_STATE.CRAWL, grabImmunity: 1 });
+    sim.swarm.state.fill(TURTLE_STATE.EGG);
+    sim.swarm.x[player.turtleId] = player.x;
+    sim.swarm.z[player.turtleId] = player.z;
+    sim.swarm.state[player.turtleId] = player.state;
+    sim._recordHistory();
+    sim.handleAction('hunter', { type: 'grab_attempt' });
+    assert.ok(sim.swarm.isAlive(player.turtleId));
+    assert.equal(crab.carryingId, -1);
+    assert.equal(crab.stats.aiEaten, 0);
+    sim.stop();
+  });
+
+  for (const role of [ROLES.CRAB, ROLES.RACCOON]) {
+    it(role + ' flips a turtle that can tap to recover and briefly avoid another hit', () => {
+      const { io } = createCapturingIo();
+      const room = makeRoom([{ id: 't', name: 'Shelly', assignedRole: ROLES.TURTLE }]);
+      const sim = new GameSim({ io, room, seed: 50, onMatchEnd: () => {} });
+      const player = sim.players.get('t');
+      sim.swarm.state.fill(TURTLE_STATE.EGG);
+      player.state = TURTLE_STATE.CRAWL;
+      player.eggProgress = 1;
+      sim.swarm.state[player.turtleId] = player.state;
+      const attacker = { role, x: player.x, z: player.z };
+      sim._aiPredatorBite(attacker, 15);
+      assert.equal(player.state, TURTLE_STATE.FLIPPED);
+      for (let taps = 0; taps < 12; taps++) sim.handleAction('t', { type: 'hatch_tap' });
+      sim.stepTick(1 / 30);
+      assert.equal(player.state, TURTLE_STATE.CRAWL);
+      assert.ok(player.grabImmunity > 0);
+      sim._aiPredatorBite(attacker, 15);
+      assert.equal(player.state, TURTLE_STATE.CRAWL);
+      sim.stop();
+    });
+  }
+
+  for (const role of [ROLES.RACCOON, ROLES.SHARK]) {
+    it(role + ' senses nearby movement once per cooldown', () => {
+      const { io, emitted } = createCapturingIo();
+      const room = makeRoom([{ id: 'p', name: 'Hunter', assignedRole: role }]);
+      const sim = new GameSim({ io, room, seed: 63, onMatchEnd: () => {} });
+      const actor = sim.players.get('p');
+      sim.swarm.x[0] = actor.x;
+      sim.swarm.z[0] = actor.z;
+      sim.swarm.state[0] = role === ROLES.SHARK ? TURTLE_STATE.DIVE : TURTLE_STATE.SPRINT;
+      sim.handleAction('p', { type: 'ability' });
+      sim.handleAction('p', { type: 'ability' });
+      const signals = emitted.filter(e => e.event === 'sense_pings');
+      assert.equal(signals.length, 1);
+      assert.equal(signals[0].target, 'p');
+      assert.ok(signals[0].payload.pings.some(ping => Math.hypot(ping.x - actor.x, ping.z - actor.z) < 0.01));
+      sim.stop();
+    });
+  }
+
+  for (const submerged of [false, true]) {
+    it('shark strike checks dive depth before breaching, submerged=' + submerged, () => {
+      const { io } = createCapturingIo();
+      const room = makeRoom([{ id: 'shark', name: 'Hunter', assignedRole: ROLES.SHARK }]);
+      const sim = new GameSim({ io, room, seed: 103, onMatchEnd: () => {} });
+      const shark = sim.players.get('shark');
+      Object.assign(shark, { x: 0, z: 350, yaw: 0, submerged });
+      sim.swarm.state.fill(TURTLE_STATE.EGG);
+      sim.swarm.state[0] = TURTLE_STATE.DIVE;
+      sim.swarm.x[0] = 0;
+      sim.swarm.z[0] = 370;
+      sim._recordHistory();
+      sim.handleAction('shark', { type: 'grab_attempt' });
+      assert.equal(shark.stats.aiEaten, submerged ? 1 : 0);
+      assert.equal(Boolean(sim.swarm.isAlive(0)), !submerged);
+      sim.stop();
+    });
+  }
+});
+
+it('shows distant turtle teammates, restricts player cameras to spectators and removes lost targets', () => {
+  const { io, emitted } = createCapturingIo();
+  const room = makeRoom([
+    { id: 'one', name: 'One', assignedRole: ROLES.TURTLE },
+    { id: 'two', name: 'Two', assignedRole: ROLES.TURTLE },
+    { id: 'bird', name: 'Bird', assignedRole: ROLES.SEAGULL },
+  ]);
+  const sim = new GameSim({ io, room, seed: 513, onMatchEnd: () => {} });
+  const one = sim.players.get('one');
+  const two = sim.players.get('two');
+  two.x = 550;
+  two.state = TURTLE_STATE.CRAWL;
+  two.eggProgress = 1;
+  const latest = id => emitted.findLast(e => e.event === 'tick_state' && e.target === id).payload;
+  sim.stepTick(1 / 30);
+  assert.equal(latest('one').friends[0].name, 'Two');
+  assert.equal(latest('two').friends[0].name, 'One');
+  assert.deepEqual(latest('bird').friends, []);
+  assert.equal(latest('bird').viewpoints, undefined);
+  assert.equal(latest('one').viewpoints, undefined);
+  Object.assign(one, { dead: true, isSpectating: true, state: TURTLE_STATE.DEAD });
+  sim.stepTick(1 / 30);
+  assert.deepEqual(latest('one').viewpoints.map(p => p.id), ['two', 'bird']);
+  assert.deepEqual(latest('two').friends, []);
+  two.disconnected = true;
+  sim.stepTick(1 / 30);
+  assert.deepEqual(latest('one').viewpoints.map(p => p.id), ['bird']);
+  sim.stop();
+});
+
+describe('Role bonuses', () => {
+  function solo(assignedRole) {
+    const { io } = createCapturingIo();
+    const room = makeRoom([{ id: 'p', name: 'Player', assignedRole, shellTint: 'amber' }]);
+    const sim = new GameSim({ io, room, seed: 777, onMatchEnd: () => {} });
+    sim.matchTime = 10;
+    return [sim, sim.players.get('p')];
+  }
+
+  it('discounts sprint cost only with two nearby peers', () => {
+    const [sim, a] = solo(ROLES.TURTLE);
+    a.state = TURTLE_STATE.CRAWL;
+    Object.assign(a.input, { sprint: true, moveZ: 1 });
+    sim.swarm.countNearbyPeers = () => 2;
+    sim._stepPlayer(a, 1 / 30);
+    assert.equal(a.stamina, 99.3);
+    sim.swarm.countNearbyPeers = () => 1;
+    sim._stepPlayer(a, 1 / 30);
+    assert.equal(a.stamina, 98.3);
+  });
+
+  it('charges a crab ambush and spends the charge once', () => {
+    const [sim, a] = solo(ROLES.CRAB);
+    sim.handleAction('p', { type: 'ability' });
+    for (let i = 0; i < 40; i++) sim._stepPlayer(a, 1 / 30);
+    assert.ok(a.ambushTime >= 1.25);
+    sim.handleAction('p', { type: 'grab_attempt' });
+    assert.equal(a.lungeSpeed, 190);
+    assert.equal(a.ambushTime, 0);
+    assert.equal(a.burrowed, false);
+  });
+
+  it('ends the raccoon chase boost after flushing seaweed', () => {
+    const [sim, a] = solo(ROLES.RACCOON);
+    const { x, z } = sim.layout.seaweeds[0];
+    Object.assign(a, { x, z });
+    sim.handleAction('p', { type: 'interact' });
+    assert.equal(a.chaseTimer, 2.5);
+    for (let i = 0; i < 76; i++) sim._stepPlayer(a, 1 / 30);
+    assert.equal(a.chaseTimer, 0);
+  });
+
+  it('breaches above the waves and returns underwater on a held dive', () => {
+    const [sim, a] = solo(ROLES.SHARK);
+    a.input.dive = true;
+    a.z = 480; // Leave clearance below the shark throughout the shoreward lunge.
+    const height = () => a.y - getWaterHeight(a.x, a.z, sim.matchTime, sim.layout);
+    const advance = () => { for (let i = 0; i < 10; i++) sim._stepPlayer(a, 1 / 30); };
+    advance();
+    assert.ok(a.submerged);
+    sim.handleAction('p', { type: 'grab_attempt' });
+    advance();
+    assert.ok(height() > 0 && !a.submerged);
+    advance();
+    advance();
+    assert.ok(height() < 0 && a.submerged);
+  });
+});
+
+describe('Asymmetric live-carry escape & predator counterplay', () => {
+  it('scales carry escape difficulty by predator species and supports LMB Grip Clamp', () => {
+    const { io, emitted } = createCapturingIo();
+    const room = makeRoom([
+      { id: 't1', name: 'Shelly', assignedRole: ROLES.TURTLE },
+      { id: 'g1', name: 'Gull', assignedRole: ROLES.SEAGULL },
+      { id: 's1', name: 'Shark', assignedRole: ROLES.SHARK },
+    ]);
+    const sim = new GameSim({ io, room, seed: 919, onMatchEnd: () => {} });
+    sim.matchTime = 20;
+    const t = sim.players.get('t1');
+    const g = sim.players.get('g1');
+    const s = sim.players.get('s1');
+    t.eggProgress = 1;
+
+    // 1. Gull carry at low altitude is easier to escape than Shark submerged Deep Drag
+    t.state = TURTLE_STATE.CARRIED;
+    t.carryStruggle = 0;
+    t.carryByRole = ROLES.SEAGULL;
+    sim.swarm.state[t.turtleId] = TURTLE_STATE.CARRIED;
+    g.carryingId = t.turtleId;
+    g.carryingIsHuman = true;
+    g.carryTimer = CARRY_PROFILES.seagull.durSec;
+    g.y = getBeachHeight(g.x, g.z, sim.layout) + 20;
+
+    sim.handleAction('t1', { type: 'hatch_tap' });
+    const gullOneTap = t.carryStruggle;
+
+    // Predator LMB Grip Clamp knocks back victim struggle & cuts carry timer
+    const beforeTimer = g.carryTimer;
+    g.clampCooldown = 0;
+    sim.handleAction('g1', { type: 'grab_attempt' });
+    assert.ok(t.carryStruggle < gullOneTap, 'Predator Grip Clamp must knock back victim struggle');
+    assert.ok(g.carryTimer < beforeTimer, 'Predator Grip Clamp must shorten carry kill timer');
+    assert.ok(emitted.some((e) => e.event === 'game_event' && e.payload.type === 'carry_clamp'));
+
+    // Reset to Shark submerged Deep Drag -> 1 tap must give much less struggle than Gull
+    g.carryingId = -1;
+    t.carryStruggle = 0;
+    t.carryByRole = ROLES.SHARK;
+    s.carryingId = t.turtleId;
+    s.carryingIsHuman = true;
+    s.carryTimer = CARRY_PROFILES.shark.durSec;
+    s.submerged = true;
+    sim.handleAction('t1', { type: 'hatch_tap' });
+    assert.ok(t.carryStruggle < gullOneTap * 0.5, 'Shark submerged Deep Drag must be far harder to escape than low Gull');
+    sim.stop();
+  });
+
+  it('triggers Crab Burrow Drag instant kill and allows AI hatchlings to break free from wild AI Gull', () => {
+    const { io, emitted } = createCapturingIo();
+    const room = makeRoom([
+      { id: 't1', name: 'Shelly', assignedRole: ROLES.TURTLE },
+      { id: 'c1', name: 'Pinchy', assignedRole: ROLES.CRAB },
+    ]);
+    const sim = new GameSim({ io, room, seed: 920, onMatchEnd: () => {} });
+    const t = sim.players.get('t1');
+    const c = sim.players.get('c1');
+    t.eggProgress = 1;
+    t.state = TURTLE_STATE.CARRIED;
+    t.carryByRole = ROLES.CRAB;
+    sim.swarm.state[t.turtleId] = TURTLE_STATE.CARRIED;
+
+    // Place Crab directly at a sand burrow -> stepPredatorCarry must instantly finish the kill
+    const burrow = sim.layout.burrows[0];
+    c.x = burrow.x;
+    c.z = burrow.z;
+    c.carryingId = t.turtleId;
+    c.carryingIsHuman = true;
+    c.carryTimer = 3.0;
+    sim._stepPlayer(c, 1 / 30);
+    assert.equal(t.dead, true, 'Dragging carried prey into a sand burrow must instantly finish the takedown');
+    assert.equal(c.carryingId, -1);
+
+    // Wild AI Gull carrying an AI hatchling: AI hatchling struggles and breaks free!
+    sim.matchTime = 20;
+    const aiGull = sim.aiPredators.find((p) => p.role === ROLES.SEAGULL);
+    const aiTid = t.turtleId === 0 ? 1 : 0;
+    sim.swarm.state[aiTid] = TURTLE_STATE.CARRIED;
+    aiGull.carryingId = aiTid;
+    aiGull.carryTimer = 6.0;
+    aiGull.carryStruggle = 0.92;
+    aiGull.state = 'carry';
+    for (let k = 0; k < 20 && aiGull.carryingId >= 0; k++) {
+      sim._stepAiPredators(0.05);
+    }
+    assert.equal(aiGull.carryingId, -1, 'AI hatchling should wriggle free from AI Gull when struggle reaches 100%');
+    assert.equal(sim.swarm.state[aiTid], TURTLE_STATE.CRAWL);
+    assert.ok(emitted.some((e) => e.event === 'game_event' && e.payload.type === 'carry_escaped' && e.payload.turtleId === aiTid));
+    sim.stop();
   });
 });

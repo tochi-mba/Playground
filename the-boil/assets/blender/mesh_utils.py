@@ -84,6 +84,22 @@ def create_mesh_object(name, verts_three, faces, uv0=None, uv1=None, vcolors=Non
     bm = bmesh.new()
     bm.from_mesh(mesh)
     bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    # The UV seams on lofted turtle parts can leave Blender guessing which side is out.
+    if material and material.name.startswith("Turtle"):
+        bm.normal_update()
+        remaining = set(bm.faces)
+        while remaining:
+            island = [remaining.pop()]
+            for face in island:
+                for edge in face.edges:
+                    for neighbor in edge.link_faces:
+                        if neighbor in remaining:
+                            remaining.remove(neighbor)
+                            island.append(neighbor)
+            center = island[0].calc_center_median()
+            volume = sum(face.calc_area() * face.normal.dot(face.calc_center_median() - center) for face in island)
+            if volume < 0:
+                bmesh.ops.reverse_faces(bm, faces=island)
     bm.to_mesh(mesh)
     bm.free()
 

@@ -133,22 +133,28 @@ def build_gull():
             ang = v * 2.0 * math.pi
             ca, sa = math.cos(ang), math.sin(ang)
             camber = 0.22 * (1.0 - ca * ca) * (thick / 0.4)
-            scallop = 0.26 * math.sin(u * 22.0) if (is_outer and ca < -0.35) else 0.0
+            # Separate the trailing edges of the flight feathers, tapering into the wing.
+            vane = math.sin(math.pi * u * (9 if is_outer else 12)) ** 2
+            scallop = -vane * max(0.0, -ca) ** 5 * (0.68 if is_outer else 0.38)
             return (x, y_mid + sa * thick * (0.7 + 0.3 * ca) + camber, z_mid + ca * chord + scallop)
 
         def w_col(u, v, p):
             ca = math.cos(v * 2.0 * math.pi)
             sa = math.sin(v * 2.0 * math.pi)
+            vane = math.sin(math.pi * u * (9 if is_outer else 12)) ** 2
+            if is_outer and u > 0.46 and ca < -0.87:
+                return col4(0.82, 0.86, 0.88)
             if is_outer and u > 0.36:
                 return col4(0.08, 0.10, 0.13)
             if not is_outer and ca < -0.62:
                 return col4(0.95, 0.96, 0.97)
             if sa > 0.0:
-                return col4(0.54, 0.59, 0.65)
+                shade = vane * max(0.0, -ca) * 0.16
+                return col4(0.48 + shade, 0.53 + shade, 0.59 + shade)
             return col4(0.90, 0.92, 0.94)
 
         name = f"Wing{'L' if side < 0 else 'R'}_{'Outer' if is_outer else 'Inner'}"
-        return create_mesh_object(name, *build_lofted_tube(w_ring, 12, 12, color_fn=w_col), material=mat, pivot_three=pivot)
+        return create_mesh_object(name, *build_lofted_tube(w_ring, 48, 14, color_fn=w_col), material=mat, pivot_three=pivot)
 
     wl_in = make_wing(-1.0, False)
     wl_out = make_wing(-1.0, True)
@@ -162,7 +168,7 @@ def build_crab(soft_mode=False):
     fname = "predator_crab_soft.glb" if soft_mode else "predator_crab.glb"
     print(f"Building Sculpted Ghost Crab ({fname})...")
     clear_scene()
-    mat = make_pbr_material("CrabMat", roughness=0.58 if soft_mode else 0.32, metallic=0.04, use_vertex_color=True, coat=0.0 if soft_mode else 0.38)
+    mat = make_pbr_material("CrabMat", roughness=0.58 if soft_mode else 0.52, metallic=0.04, use_vertex_color=True, coat=0.0 if soft_mode else 0.14)
 
     def cara_ring(u, v):
         zn = -1.0 + 2.0 * u
@@ -182,9 +188,12 @@ def build_crab(soft_mode=False):
         n = organic_noise(p[0] * 0.45, p[1] * 0.6, p[2] * 0.45)
         if soft_mode:
             return col4(0.84 + n * 0.04, 0.72 + n * 0.04, 0.56 + n * 0.04)
-        return col4(0.82 + n * 0.07, 0.75 + n * 0.06, 0.62 + n * 0.05)
+        mottling = organic_noise(abs(p[0]) * 2.4, p[1], p[2] * 2.4)
+        saddle = math.exp(-((abs(p[0]) - 2.1) ** 2 + (p[2] + 0.4) ** 2) / 3.6)
+        shade = 0.16 * n + 0.18 * mottling - 0.24 * saddle
+        return col4(0.72 + shade, 0.60 + shade, 0.41 + shade * 0.8)
 
-    cara_parts = [build_lofted_tube(cara_ring, 14, 16, color_fn=cara_col)]
+    cara_parts = [build_lofted_tube(cara_ring, 36, 32, color_fn=cara_col)]
 
     for side in (-1.0, 1.0):
         sh = 2.2 if soft_mode else 3.8
@@ -296,10 +305,11 @@ def build_raccoon():
         sa = math.sin(v * 2.0 * math.pi)
         n = organic_noise(p[0] * 0.5, p[1] * 0.5, p[2] * 0.5)
         spine = max(0.0, sa - 0.35) * 0.16
-        val = 0.38 + n * 0.07 - spine
+        guard_hair = organic_noise(p[0] * 4, p[1] * 4, p[2] * 0.55)
+        val = 0.34 + n * 0.14 + guard_hair * 0.13 - spine
         return col4(val * 1.04, val * 0.99, val * 0.93)
 
-    body_obj = create_mesh_object("Body", *build_lofted_tube(body_r, 20, 16, color_fn=body_col), material=mat, pivot_three=(0.0, 0.0, 0.0))
+    body_obj = create_mesh_object("Body", *build_lofted_tube(body_r, 48, 48, color_fn=body_col), material=mat, pivot_three=(0.0, 0.0, 0.0))
 
     head_parts = []
 

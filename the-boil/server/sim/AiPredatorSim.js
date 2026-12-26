@@ -1,4 +1,4 @@
-import { BALANCE, MODES, ROLES, TURTLE_STATE } from '../../shared/constants.js';
+import { BALANCE, CARRY_PROFILES, MODES, ROLES, TURTLE_STATE } from '../../shared/constants.js';
 import {
   clamp,
   getBeachHeight,
@@ -21,9 +21,14 @@ export function spawnAiPredators(sim, playerList) {
     { role: ROLES.SHARK, count: isCoop || isSolo ? 4 : humanRoles.has(ROLES.SHARK) ? 2 : 3 },
   ];
 
+  // Keep the player's opening view clear of AI claws at shared burrows.
+  const freeBurrows = sim.layout.burrows.filter(burrow =>
+    !Array.from(sim.players.values()).some(player => player.role === ROLES.CRAB &&
+      Math.hypot(player.x - burrow.x, player.z - burrow.z) < 45));
   let idx = 0;
   for (const s of specs) {
-    for (let k = 0; k < s.count; k++) {
+    const count = s.role === ROLES.CRAB ? Math.min(s.count, freeBurrows.length) : s.count;
+    for (let k = 0; k < count; k++) {
       const corridorX = k < 2 ? -240 + sim.rng() * 480 : -460 + sim.rng() * 920;
       const ai = {
         id: `ai_${s.role}_${idx++}`,
@@ -42,9 +47,10 @@ export function spawnAiPredators(sim, playerList) {
         eatLock: 0,
         carryingId: -1,
         carryTimer: 0,
+        carryStruggle: 0,
         orbitAngle: (k / Math.max(1, s.count)) * Math.PI * 2 + sim.rng() * 0.5,
         orbitDir: k % 2 === 0 ? 1 : -1,
-        homeBurrow: sim.layout.burrows[idx % sim.layout.burrows.length],
+        homeBurrow: s.role === ROLES.CRAB ? freeBurrows[k] : null,
         patrolDir: k % 2 === 0 ? 1 : -1,
       };
       if (s.role === ROLES.CRAB) {
@@ -77,10 +83,11 @@ export function finishAiCarryKill(sim, ai) {
   if (v && !v.dead) {
     v.dead = true;
     v.state = TURTLE_STATE.DEAD;
+    v.carryByRole = null;
     v.isSpectating = true;
     v.stats.caughtAtSec = Math.round(sim.matchTime);
     sim.io.to(sim.room.code).emit('game_event', {
-      type: 'human_eliminated',
+      type: 'human_eliminated', x: v.x, y: v.y, z: v.z,
       predatorId: ai.id,
       predatorName: `Wild ${ai.role}`,
       victimId: v.id,
@@ -88,6 +95,12 @@ export function finishAiCarryKill(sim, ai) {
       turtleId: tid,
       turncoat: false,
     });
+  } else if (!hid) {
+    sim.aiDead++;
+    sim.io.to(sim.room.code).emit('game_event', {
+      type: 'wild_kill', x: sim.swarm.x[tid], y: sim.swarm.y[tid], z: sim.swarm.z[tid],
+    });
+    sim.swarm.applyScatterImpulse(sim.swarm.x[tid], sim.swarm.z[tid], 65, 44);
   }
 }
 
@@ -168,7 +181,7 @@ export function aiPredatorBite(sim, ai, radius) {
         v.stats.caughtAtSec = Math.round(sim.matchTime);
         sim.swarm.markDead(i);
         sim.io.to(sim.room.code).emit('game_event', {
-          type: 'human_eliminated',
+          type: 'human_eliminated', x: v.x, y: v.y, z: v.z,
           predatorId: ai.id,
           predatorName: ai.role === ROLES.SHARK ? 'Wild Blacktip Shark' : `Wild ${ai.role}`,
           victimId: v.id,
@@ -180,11 +193,14 @@ export function aiPredatorBite(sim, ai, radius) {
       }
 
       if (ai.role === ROLES.SEAGULL) {
+        const profile = CARRY_PROFILES[ai.role] || CARRY_PROFILES.seagull;
         v.state = TURTLE_STATE.CARRIED;
         v.carryStruggle = 0;
+        v.carryByRole = ai.role;
         sim.swarm.state[i] = TURTLE_STATE.CARRIED;
         ai.carryingId = i;
-        ai.carryTimer = 2.6;
+        ai.carryTimer = profile.durSec;
+        ai.carryStruggle = 0;
         ai.state = 'carry';
         sim.io.to(sim.room.code).emit('game_event', {
           type: 'human_grabbed',
@@ -210,8 +226,20 @@ export function aiPredatorBite(sim, ai, radius) {
       return;
     }
   } else {
+    if ((ai.role === ROLES.SEAGULL || ai.role === ROLES.CRAB) && sim.rng() < 0.5) {
+      const profile = CARRY_PROFILES[ai.role] || CARRY_PROFILES.seagull;
+      sim.swarm.state[i] = TURTLE_STATE.CARRIED;
+      ai.carryingId = i;
+      ai.carryTimer = profile.durSec;
+      ai.carryStruggle = 0;
+      ai.state = 'carry';
+      return;
+    }
     sim.swarm.markDead(i);
     sim.aiDead++;
+    sim.io.to(sim.room.code).emit('game_event', {
+      type: 'wild_kill', x: sim.swarm.x[i], y: sim.swarm.y[i], z: sim.swarm.z[i],
+    });
     sim.swarm.applyScatterImpulse(sim.swarm.x[i], sim.swarm.z[i], 65, 44);
   }
 }
@@ -222,26 +250,72 @@ export function stepAiPredators(sim, dt) {
   for (const ai of sim.aiPredators) {
     if (ai.carryingId >= 0) {
       ai.carryTimer -= dt;
-      ai.vx = Math.sin(ai.yaw) * 48;
-      ai.vz = Math.cos(ai.yaw) * 48;
-      ai.x = clamp(ai.x + ai.vx * dt, -560, 560);
-      ai.z = clamp(ai.z + ai.vz * dt, -360, 320);
-      ai.y = Math.min(135, ai.y + 32 * dt);
+      if (ai.role === ROLES.SEAGULL) {
+        ai.vx = Math.sin(ai.yaw) * 48;
+        ai.vz = Math.cos(ai.yaw) * 48;
+        ai.x = clamp(ai.x + ai.vx * dt, -560, 560);
+        ai.z = clamp(ai.z + ai.vz * dt, -360, 320);
+        ai.y = Math.min(135, ai.y + 32 * dt);
+      } else if (ai.role === ROLES.CRAB && ai.homeBurrow) {
+        const dx = ai.homeBurrow.x - ai.x;
+        const dz = ai.homeBurrow.z - ai.z;
+        const d = Math.hypot(dx, dz) || 1;
+        ai.vx = (dx / d) * 34;
+        ai.vz = (dz / d) * 34;
+        ai.x = clamp(ai.x + ai.vx * dt, -560, 560);
+        ai.z = clamp(ai.z + ai.vz * dt, -340, 210);
+        ai.y = getBeachHeight(ai.x, ai.z, sim.layout) + 0.05;
+        ai.yaw = Math.atan2(ai.vx, ai.vz);
+      }
 
-      const hid = sim.humanTurtleMap.get(ai.carryingId);
-      const victim = hid ? sim.players.get(hid) : null;
-      if (!victim || victim.dead || victim.state !== TURTLE_STATE.CARRIED) {
+      const tid = ai.carryingId;
+      const hid = sim.humanTurtleMap.get(tid);
+      if (hid) {
+        const victim = sim.players.get(hid);
+        if (!victim || victim.dead || victim.state !== TURTLE_STATE.CARRIED) {
+          ai.carryingId = -1;
+          ai.carryTimer = 0;
+          ai.state = 'patrol';
+        } else {
+          victim.x = ai.x;
+          victim.y = ai.role === ROLES.SEAGULL ? ai.y - 4.5 : ai.y + 1.2;
+          victim.z = ai.z;
+          sim.swarm.x[tid] = victim.x;
+          sim.swarm.y[tid] = victim.y;
+          sim.swarm.z[tid] = victim.z;
+          if (ai.carryTimer <= 0) finishAiCarryKill(sim, ai);
+        }
+      } else if (!sim.swarm.isAlive(tid) || sim.swarm.state[tid] !== TURTLE_STATE.CARRIED) {
         ai.carryingId = -1;
         ai.carryTimer = 0;
         ai.state = 'patrol';
       } else {
-        victim.x = ai.x;
-        victim.y = ai.y - 4.5;
-        victim.z = ai.z;
-        sim.swarm.x[ai.carryingId] = victim.x;
-        sim.swarm.y[ai.carryingId] = victim.y;
-        sim.swarm.z[ai.carryingId] = victim.z;
-        if (ai.carryTimer <= 0) finishAiCarryKill(sim, ai);
+        sim.swarm.x[tid] = ai.x;
+        sim.swarm.y[tid] = ai.role === ROLES.SEAGULL ? ai.y - 4.5 : ai.y + 1.2;
+        sim.swarm.z[tid] = ai.z;
+        const profile = CARRY_PROFILES[ai.role] || CARRY_PROFILES.seagull;
+        ai.carryStruggle += profile.aiEscapeRate * (0.7 + sim.rng() * 0.6) * dt;
+        if (ai.carryStruggle >= 1) {
+          sim.swarm.state[tid] = TURTLE_STATE.CRAWL;
+          sim.swarm.y[tid] = getBeachHeight(ai.x, ai.z, sim.layout) + 0.35;
+          ai.carryingId = -1;
+          ai.carryTimer = 0;
+          ai.carryStruggle = 0;
+          ai.state = 'patrol';
+          ai.eatLock = 1.6;
+          sim.io.to(sim.room.code).emit('game_event', {
+            type: 'carry_escaped',
+            predatorId: ai.id,
+            turtleId: tid,
+            x: ai.x,
+            z: ai.z,
+          });
+        } else if (
+          ai.carryTimer <= 0 ||
+          (ai.role === ROLES.CRAB && ai.homeBurrow && Math.hypot(ai.x - ai.homeBurrow.x, ai.z - ai.homeBurrow.z) < ai.homeBurrow.radius + 14)
+        ) {
+          finishAiCarryKill(sim, ai);
+        }
       }
       continue;
     }

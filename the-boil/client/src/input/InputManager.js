@@ -140,13 +140,7 @@ export class InputManager {
       this.mouseDown = false;
       this._dragLook.active = false;
       this.lastRockSide = 0;
-      this.touchMove.active = false;
-      this.touchMove.x = 0;
-      this.touchMove.y = 0;
-      this.touchMove.sprint = false;
-      this.touchLook.active = false;
-      this.touchLook.pointerId = null;
-      for (const k of Object.keys(this.touchButtons)) this.touchButtons[k] = false;
+      this.resetTouch?.();
     });
 
     // Prevent browser context menu on canvas so RMB triggers predator ability cleanly!
@@ -232,13 +226,21 @@ export class InputManager {
       }
     });
 
-    // Touch look on right half of canvas + tap-anywhere to hatch during Egg phase!
+    // Touch look on right half of canvas + screen-wide tap-to-hatch during Egg phase!
+    window.addEventListener('pointerdown', (e) => {
+      if (e.pointerType !== 'touch' && !this.isTouchDevice) return;
+      if (!this.callbacks.isPlaying?.() || !this.callbacks.isEggMode?.()) return;
+      if (e.target.closest?.('button, input, select, .modal, .hud-top-right')) return;
+      if (e.pointerType === 'touch') e.preventDefault();
+      this.callbacks.onHatchTap?.();
+    }, { passive: false });
+
     this.canvas.addEventListener('pointerdown', (e) => {
-      if (e.pointerType !== 'touch') return;
-      if (this.callbacks.isEggMode?.()) {
-        this.callbacks.onHatchTap?.();
-      }
-      if (e.clientX > window.innerWidth * 0.42 && !this.touchLook.active) {
+      if (e.pointerType !== 'touch' || !this.callbacks.isPlaying?.()) return;
+      e.preventDefault();
+      if (this.callbacks.isEggMode?.()) return;
+      this.callbacks.onHatchTap?.();
+      if (e.clientX >= window.innerWidth / 2 && !this.touchLook.active) {
         this.touchLook.active = true;
         this.touchLook.pointerId = e.pointerId;
         this.touchLook.lastX = e.clientX;
@@ -332,21 +334,30 @@ export class InputManager {
 
   attachJoystickElement(baseEl, knobEl) {
     if (!baseEl) return;
-    baseEl.addEventListener('pointerdown', (e) => {
-      e.preventDefault();
-      baseEl.setPointerCapture(e.pointerId);
-      const rect = baseEl.getBoundingClientRect();
-      this.touchMove.active = true;
-      this.touchMove.pointerId = e.pointerId;
-      this.touchMove.originX = rect.left + rect.width / 2;
-      this.touchMove.originY = rect.top + rect.height / 2;
+    this.canvas.addEventListener('pointerdown', (e) => {
+      if (e.pointerType !== 'touch' || e.clientX >= window.innerWidth / 2 ||
+          this.touchMove.active || !this.callbacks.shouldLockPointer?.() || this.callbacks.isEggMode?.()) return;
+      this.canvas.setPointerCapture(e.pointerId);
+      Object.assign(this.touchMove, {
+        active: true, pointerId: e.pointerId, originX: e.clientX, originY: e.clientY,
+      });
+      baseEl.classList.add('engaged');
+      baseEl.style.left = e.clientX + 'px';
+      baseEl.style.top = e.clientY + 'px';
     });
-    baseEl.addEventListener('pointermove', (e) => {
+    this.canvas.addEventListener('pointermove', (e) => {
       if (!this.touchMove.active || e.pointerId !== this.touchMove.pointerId) return;
       const dx = e.clientX - this.touchMove.originX;
       const dy = e.clientY - this.touchMove.originY;
       const maxR = 46;
       const dist = Math.hypot(dx, dy);
+      // Follow long drags so changing direction takes at most one radius.
+      if (dist > maxR) {
+        this.touchMove.originX = e.clientX - dx * maxR / dist;
+        this.touchMove.originY = e.clientY - dy * maxR / dist;
+        baseEl.style.left = this.touchMove.originX + 'px';
+        baseEl.style.top = this.touchMove.originY + 'px';
+      }
       const rawX = dist > 0 ? (dx / dist) * Math.min(1, dist / maxR) : 0;
       const rawY = dist > 0 ? (dy / dist) * Math.min(1, dist / maxR) : 0;
       const [nx, ny] = applyRadialDeadzone(rawX, rawY, 0.12);
@@ -354,12 +365,16 @@ export class InputManager {
       this.touchMove.y = ny;
       // Only auto-sprint at the very outer rim (>92%) so stealth isn't accidentally broken
       this.touchMove.sprint = dist > maxR * 0.92;
+      baseEl.classList.toggle('sprinting', this.touchMove.sprint);
       if (knobEl) {
         knobEl.style.transform = `translate(${nx * maxR * 0.65}px, ${ny * maxR * 0.65}px)`;
       }
     });
     const endStick = (e) => {
-      if (e.pointerId !== this.touchMove.pointerId) return;
+      if (e?.pointerId != null && e.pointerId !== this.touchMove.pointerId) return;
+      baseEl.classList.remove('engaged', 'sprinting');
+      baseEl.style.left = '';
+      baseEl.style.top = '';
       this.touchMove.active = false;
       this.touchMove.pointerId = null;
       this.touchMove.x = 0;
@@ -367,8 +382,17 @@ export class InputManager {
       this.touchMove.sprint = false;
       if (knobEl) knobEl.style.transform = 'translate(0px, 0px)';
     };
-    baseEl.addEventListener('pointerup', endStick);
-    baseEl.addEventListener('pointercancel', endStick);
+    for (const event of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+      this.canvas.addEventListener(event, endStick);
+    }
+    this.resetTouch = () => {
+      endStick();
+      this.touchLook.active = false;
+      this.touchLook.pointerId = null;
+      for (const key of Object.keys(this.touchButtons)) this.touchButtons[key] = false;
+      document.querySelectorAll('.tbtn.active:not(#tbtn-gyro)').forEach(btn => btn.classList.remove('active'));
+    };
+    window.addEventListener('orientationchange', this.resetTouch);
   }
 
   rumble(durationMs = 80, weak = 0.25, strong = 0.4) {

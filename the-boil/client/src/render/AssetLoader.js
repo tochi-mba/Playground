@@ -39,26 +39,63 @@ const TEXTURE_SPECS = {
   shadowGull: { path: '/textures/shadow_gull.png', srgb: true, repeat: false },
 };
 
+const ASSET_TIMEOUT_MS = 15_000;
+
 let cachedAssetsPromise = null;
+let cachedAssetsRef = null;
+const progressListeners = new Set();
+
+function withTimeout(promise, ms, label) {
+  let timer = null;
+  return Promise.race([
+    promise.finally(() => {
+      if (timer) clearTimeout(timer);
+    }),
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`Timeout after ${ms}ms loading ${label}`)), ms);
+    }),
+  ]);
+}
+
+function notifyProgress(kind, key) {
+  if (!cachedAssetsRef) return;
+  for (const fn of progressListeners) {
+    try {
+      fn(cachedAssetsRef, { kind, key });
+    } catch {
+      // Never let one listener break asset streaming
+    }
+  }
+}
 
 /**
- * Loads all Blender 5.3 sculpted PBR .glb models and seamless PBR textures once,
- * caching the promise across biome/match rebuilds.
+ * Loads all Blender 5.3 sculpted PBR .glb models and seamless PBR textures progressively,
+ * notifying `onProgress(assets, { kind, key })` immediately as each model/texture finishes
+ * so slow textures over mobile Wi-Fi NEVER stall already-downloaded turtle/predator models!
  */
-export function loadGameAssets(maxAnisotropy = 8) {
-  if (cachedAssetsPromise) return cachedAssetsPromise;
+export function loadGameAssets(maxAnisotropy = 8, onProgress = null) {
+  if (typeof onProgress === 'function') {
+    progressListeners.add(onProgress);
+  }
+  if (cachedAssetsPromise) {
+    if (typeof onProgress === 'function' && cachedAssetsRef) {
+      onProgress(cachedAssetsRef, { kind: 'cached', key: 'all' });
+    }
+    return cachedAssetsPromise;
+  }
 
   const gltfLoader = new GLTFLoader();
   const texLoader = new THREE.TextureLoader();
 
   const models = {};
   const textures = {};
+  cachedAssetsRef = { models, textures };
 
   const modelTasks = Object.entries(MODEL_PATHS).map(([key, url]) =>
-    gltfLoader
-      .loadAsync(url)
+    withTimeout(gltfLoader.loadAsync(url), ASSET_TIMEOUT_MS, url)
       .then((gltf) => {
         models[key] = gltf.scene;
+        notifyProgress('model', key);
       })
       .catch((err) => {
         console.warn(`[AssetLoader] Could not load model ${url}:`, err?.message || err);
@@ -67,8 +104,7 @@ export function loadGameAssets(maxAnisotropy = 8) {
   );
 
   const texTasks = Object.entries(TEXTURE_SPECS).map(([key, spec]) =>
-    texLoader
-      .loadAsync(spec.path)
+    withTimeout(texLoader.loadAsync(spec.path), ASSET_TIMEOUT_MS, spec.path)
       .then((tex) => {
         tex.colorSpace = spec.srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
         if (spec.repeat) {
@@ -81,6 +117,7 @@ export function loadGameAssets(maxAnisotropy = 8) {
         tex.anisotropy = Math.min(maxAnisotropy, 8);
         tex.needsUpdate = true;
         textures[key] = tex;
+        notifyProgress('texture', key);
       })
       .catch((err) => {
         console.warn(`[AssetLoader] Could not load texture ${spec.path}:`, err?.message || err);
@@ -88,7 +125,7 @@ export function loadGameAssets(maxAnisotropy = 8) {
       })
   );
 
-  cachedAssetsPromise = Promise.all([...modelTasks, ...texTasks]).then(() => ({ models, textures }));
+  cachedAssetsPromise = Promise.all([...modelTasks, ...texTasks]).then(() => cachedAssetsRef);
   return cachedAssetsPromise;
 }
 

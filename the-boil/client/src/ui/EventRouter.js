@@ -1,5 +1,5 @@
 import { ROLES } from '@shared/constants.js';
-import { getBeachHeight, getWaterHeight } from '@shared/terrain.js';
+import { getBeachHeight, getWaterHeight, getWaveState } from '@shared/terrain.js';
 
 /**
  * Handles predator sense pings (Keen Ears, Electro-Sense, Crab Seismic Sense).
@@ -49,6 +49,9 @@ export function handleSensePings(app, { role, pings = [], silent = false, origin
  * blast craters, local prop state sync, and closed-caption / radar feedback.
  */
 export function handleGameEvent(app, ev) {
+  if (['human_eliminated', 'wild_kill', 'ai_eaten'].includes(ev.type)) {
+    showBlood(app, ev);
+  }
   if (ev.type === 'chirp' || ev.type === 'spirit_chirp') {
     if (ev.actorId !== app.myId) app.sound.playChirp(ev.chirpId, ev.loud, ev.x, ev.z);
     app.vfx.spawnRipple(ev.x, ev.z, ev.loud ? 160 : 60, ev.loud ? 0xd98a3c : 0x4ca89f, app.layout, 1.4, app.renderTime);
@@ -70,6 +73,7 @@ export function handleGameEvent(app, ev) {
     const by = Number.isFinite(ev.y) ? ev.y : getBeachHeight(ev.x, ev.z, app.layout) + 0.5;
     app.sound.playExplosion(ev.x, ev.z, scale);
     app.vfx.spawnExplosion(ev.x, by, ev.z, scale, app.layout);
+    for (const hit of ev.casualties || []) showBlood(app, hit);
     app.beach.stampBlastCrater(ev.x, ev.z, ev.radius || (isArt ? 32 : 26));
     app.hud.pushRadarPing(ev.x, ev.z, '#ff8822');
     if (app.myActor) {
@@ -133,10 +137,27 @@ export function handleGameEvent(app, ev) {
     app.input.rumble(180, 0.5, 0.7);
     app.vfx.spawnSplash(ev.x, getWaterHeight(ev.x, ev.z, app.renderTime, app.layout) + 1.2, ev.z, 22);
     app.hud.showCaption('[TUMBLED BY BREAKER! HOLD SPACE TO DIVE UNDER WAVES!]');
+  } else if (ev.type === 'carry_clamp') {
+    if (ev.predatorRole === ROLES.SHARK) app.sound.playSharkBite(true, ev.x, ev.z);
+    else if (ev.predatorRole === ROLES.CRAB) app.sound.playCrabClack(true, ev.x, ev.z);
+    else app.sound.playGrabSnap(ev.x, ev.z);
+    if (ev.victimId === app.myId) {
+      app.sceneMgr.addShake(1.25);
+      app.input.rumble(130, 0.45, 0.7);
+      app.hud.showCaption('[GRIP CLAMPED! STRUGGLE HARDER!]');
+    } else if (ev.predatorId === app.myId) {
+      app.sceneMgr.addShake(0.45);
+      app.input.rumble(80, 0.25, 0.45);
+    }
   } else if (ev.type === 'carry_escaped') {
     app.sound.playFlipSuccess();
     app.vfx.spawnSandPuff(ev.x, getBeachHeight(ev.x, ev.z, app.layout) + 2, ev.z, 0xe8d9be, 20);
     if (ev.victimId === app.myId) app.hud.showCaption('[WRIGGLED FREE! RUN!]');
+    else if (ev.predatorId === app.myId) {
+      app.sceneMgr.addShake(0.8);
+      app.input.rumble(140, 0.35, 0.5);
+      app.hud.showCaption('[PREY WRIGGLED FREE! CLAMP OR USE COUNTERPLAY NEXT TIME!]');
+    }
   } else if (ev.type === 'gull_screech') {
     app.sound.playGullScreech(ev.x, ev.z);
     app.vfx.spawnRipple(ev.x, ev.z, 190, 0xf4ede1, app.layout, 1.4, app.renderTime);
@@ -235,4 +256,12 @@ export function handleGameEvent(app, ev) {
     app.input.rumble(200, 0.5, 0.8);
     app.hud.showCaption(`[Flipped by wild ${ev.role}! Tap A/D or SPACE to right yourself!]`);
   }
+}
+
+function showBlood(app, { x, y, z }) {
+  if (!Number.isFinite(x) || !Number.isFinite(z)) return;
+  const water = z >= getWaveState(app.renderTime, x).swashZ;
+  const surface = water ? getWaterHeight(x, z, app.renderTime, app.layout) : getBeachHeight(x, z, app.layout);
+  app.vfx.spawnBlood(x, y ?? surface + 1, z, water);
+  if (!water) app.beach.stampBlood(x, z);
 }

@@ -1,5 +1,6 @@
 import {
   BALANCE,
+  CARRY_PROFILES,
   HISTORY_TICKS,
   MAX_REWIND_MS,
   MODES,
@@ -33,6 +34,7 @@ export function spawnPredatorActor(sim, actor, role) {
   actor.vz = 0;
   actor.diving = false;
   actor.diveTimer = 0;
+  actor.ambushTime = actor.chaseTimer = actor.breachTimer = 0;
   actor.burrowed = false;
   actor.carryingId = -1;
   actor.carryingIsHuman = false;
@@ -52,9 +54,15 @@ export function spawnPredatorActor(sim, actor, role) {
     actor.y = getBeachHeight(actor.x, actor.z, sim.layout) + 92;
     actor.yaw = Math.PI * 0.85;
   } else if (role === ROLES.CRAB) {
-    const burrow = sim.layout.burrows[Math.floor(sim.rng() * sim.layout.burrows.length)];
+    const available = sim.layout.burrows.filter(burrow =>
+      !Array.from(sim.players.values()).some(other => other.role === ROLES.CRAB &&
+        Math.hypot(other.x - burrow.x, other.z - burrow.z) < 45));
+    const burrows = available.length ? available : sim.layout.burrows;
+    const burrow = burrows[Math.floor(sim.rng() * burrows.length)];
     actor.x = burrow.x;
-    actor.z = burrow.z;
+    // Start on the dry approach, clear of the steep crater and facing the nests.
+    actor.z = burrow.z - burrow.radius * 2.4;
+    resolveObstacleCollision(actor, 5.5, sim.layout);
     actor.y = getBeachHeight(actor.x, actor.z, sim.layout) + 0.05;
     actor.yaw = Math.PI;
   } else if (role === ROLES.RACCOON) {
@@ -126,6 +134,7 @@ export function handlePredatorAbility(sim, a) {
   } else if (a.role === ROLES.CRAB) {
     const wave = getWaveState(sim.matchTime, a.x);
     if (!a.burrowed && (a.carryingId >= 0 || a.z > wave.swashZ + 8)) return;
+    a.ambushTime = 0;
     a.burrowed = !a.burrowed;
     a.abilityCooldown = 0.7;
     a.burrowSenseTimer = a.burrowed ? 0.25 : 0;
@@ -208,9 +217,122 @@ export function handlePredatorAbility(sim, a) {
   }
 }
 
+export function handlePredatorClamp(sim, a) {
+  if (a.carryingId < 0 || a.clampCooldown > 0) return;
+  const profile = CARRY_PROFILES[a.role] || CARRY_PROFILES.seagull;
+  a.clampCooldown = BALANCE.CARRY_CLAMP_CD_SEC;
+  a.snapTimer = 0.28;
+  a.carryTimer = Math.max(0.15, a.carryTimer - profile.clampTimeCut);
+
+  const victimId = a.carryingIsHuman ? sim.humanTurtleMap.get(a.carryingId) : null;
+  const victim = victimId ? sim.players.get(victimId) : null;
+  if (victim) {
+    victim.carryStruggle = Math.max(0, victim.carryStruggle - profile.clampKnockback);
+    a.preyStruggle = victim.carryStruggle;
+  } else {
+    a.preyStruggle = Math.max(0, (a.preyStruggle || 0) - profile.clampKnockback * 1.15);
+  }
+
+  sim.io.to(sim.room.code).emit('game_event', {
+    type: 'carry_clamp',
+    actorId: a.id,
+    predatorId: a.id,
+    victimId: victim?.id || null,
+    role: a.role,
+    predatorRole: a.role,
+    x: a.x,
+    z: a.z,
+  });
+}
+
+export function stepPredatorCarry(sim, a, dt) {
+  if (a.carryingId < 0) return;
+  const profile = CARRY_PROFILES[a.role] || CARRY_PROFILES.seagull;
+
+  // Shark Deep Drag drains kill timer 1.35x faster!
+  const drainMult = a.role === ROLES.SHARK && a.submerged ? 1.35 : 1.0;
+  a.carryTimer -= dt * drainMult;
+
+  // Position carried hatchling visibly in jaws/claws/talons
+  let cx = a.x;
+  let cy = a.y;
+  let cz = a.z;
+  if (a.role === ROLES.SEAGULL) {
+    cx = a.x + Math.sin(a.yaw) * 2.0;
+    cy = a.y - 4.8;
+    cz = a.z + Math.cos(a.yaw) * 2.0;
+  } else if (a.role === ROLES.CRAB) {
+    cx = a.x + Math.sin(a.yaw) * 7.4;
+    cy = a.y + 3.6;
+    cz = a.z + Math.cos(a.yaw) * 7.4;
+  } else if (a.role === ROLES.RACCOON) {
+    cx = a.x + Math.sin(a.yaw) * 14.0;
+    cy = a.y + 6.0;
+    cz = a.z + Math.cos(a.yaw) * 14.0;
+  } else {
+    cx = a.x + Math.sin(a.yaw) * 16.5;
+    cy = a.y - 1.0;
+    cz = a.z + Math.cos(a.yaw) * 16.5;
+  }
+
+  const victimId = a.carryingIsHuman ? sim.humanTurtleMap.get(a.carryingId) : null;
+  const victim = victimId ? sim.players.get(victimId) : null;
+  if (victim) {
+    victim.x = cx;
+    victim.y = cy;
+    victim.z = cz;
+    a.preyStruggle = victim.carryStruggle;
+  } else {
+    // Feisty AI turtle actively wriggles free unless predator clamps / climbs high / drags deep!
+    let mod = 1.0;
+    if (a.role === ROLES.SEAGULL) {
+      const surfY = Math.max(getBeachHeight(a.x, a.z, sim.layout), getWaterHeight(a.x, a.z, sim.matchTime, sim.layout));
+      if (a.y - surfY > 65) mod = 0.62;
+    } else if (a.role === ROLES.SHARK && a.submerged) {
+      mod = 0.58;
+    }
+    a.preyStruggle = Math.min(1, (a.preyStruggle || 0) + dt * profile.aiEscapeRate * mod);
+    if (a.preyStruggle >= 1) {
+      const tid = a.carryingId;
+      a.carryingId = -1;
+      a.carryingIsHuman = false;
+      a.carryTimer = 0;
+      a.preyStruggle = 0;
+      a.eatLockTimer = 1.4;
+      const wv = getWaveState(sim.matchTime, cx);
+      const inW = cz >= wv.swashZ + 20;
+      sim.swarm.x[tid] = cx;
+      sim.swarm.z[tid] = cz;
+      sim.swarm.y[tid] = inW ? getWaterHeight(cx, cz, sim.matchTime, sim.layout) - 0.55 : getBeachHeight(cx, cz, sim.layout) + 0.4;
+      sim.swarm.state[tid] = inW ? TURTLE_STATE.SWIM : TURTLE_STATE.PANIC;
+      sim.swarm.timer[tid] = 1.6;
+      sim.io.to(sim.room.code).emit('game_event', { type: 'carry_escaped', role: a.role, x: cx, z: cz });
+      return;
+    }
+  }
+
+  sim.swarm.x[a.carryingId] = cx;
+  sim.swarm.y[a.carryingId] = cy;
+  sim.swarm.z[a.carryingId] = cz;
+
+  // Ghost Crab signature lockdown: dragging prey into ANY sand burrow finishes the kill instantly!
+  if (a.role === ROLES.CRAB) {
+    const inBurrow = sim.layout.burrows.some((b) => Math.hypot(b.x - a.x, b.z - a.z) < b.radius + 18);
+    if (inBurrow) {
+      a.carryTimer = 0;
+    }
+  }
+
+  if (a.carryTimer <= 0) finishCarryKill(sim, a);
+}
+
 export function handlePredatorGrabAttempt(sim, a, payload = {}) {
   if (sim.matchTime < BALANCE.PREDATOR_ENTRY_DELAY_SEC && sim.players.size > 1) return;
-  if (a.carryingId >= 0 || a.eatLockTimer > 0 || a.stuffedTimer > 0 || a.grabCooldown > 0) return;
+  if (a.carryingId >= 0) {
+    handlePredatorClamp(sim, a);
+    return;
+  }
+  if (a.eatLockTimer > 0 || a.stuffedTimer > 0 || a.grabCooldown > 0) return;
 
   if (a.role === ROLES.SEAGULL) {
     const surfaceAtGull = Math.max(
@@ -230,14 +352,17 @@ export function handlePredatorGrabAttempt(sim, a, payload = {}) {
     }
   }
 
+  const underwaterStrike = a.role === ROLES.SHARK && a.submerged;
   const wasBurrowed = a.role === ROLES.CRAB && a.burrowed;
+  const charged = wasBurrowed && a.ambushTime >= 1.25;
+  a.ambushTime = 0;
   a.grabCooldown = a.role === ROLES.CRAB ? 1.15 : a.role === ROLES.SHARK ? 1.35 : 0.95;
   a.burrowed = false;
   a.snapTimer = 0.35;
 
   if (a.role === ROLES.CRAB) {
     a.lungeTimer = wasBurrowed ? 0.30 : 0.22;
-    a.lungeSpeed = wasBurrowed ? 158 : 122;
+    a.lungeSpeed = charged ? 190 : wasBurrowed ? 158 : 122;
     a.vx = Math.sin(a.yaw) * a.lungeSpeed;
     a.vz = Math.cos(a.yaw) * a.lungeSpeed;
     if (wasBurrowed) {
@@ -254,6 +379,8 @@ export function handlePredatorGrabAttempt(sim, a, payload = {}) {
     a.vx = Math.sin(a.yaw) * a.lungeSpeed;
     a.vz = Math.cos(a.yaw) * a.lungeSpeed;
     if (a.submerged) {
+      a.breachTimer = 0.65;
+      a.breachDepth = a.y - getWaterHeight(a.x, a.z, sim.matchTime, sim.layout);
       a.submerged = false;
       a.vy = 28;
     }
@@ -276,6 +403,10 @@ export function handlePredatorGrabAttempt(sim, a, payload = {}) {
   }
   let ex = Number.isFinite(payload.endX) ? payload.endX : sx + Math.sin(a.yaw) * (a.role === ROLES.SHARK ? 34 : 28);
   let ez = Number.isFinite(payload.endZ) ? payload.endZ : sz + Math.cos(a.yaw) * (a.role === ROLES.SHARK ? 34 : 28);
+  if (charged) {
+    ex = sx + Math.sin(a.yaw) * maxLunge;
+    ez = sz + Math.cos(a.yaw) * maxLunge;
+  }
   const de = Math.hypot(ex - sx, ez - sz);
   if (de > maxLunge) {
     ex = sx + ((ex - sx) / de) * maxLunge;
@@ -292,7 +423,12 @@ export function handlePredatorGrabAttempt(sim, a, payload = {}) {
     if (!sim.swarm.isAlive(i)) continue;
     const st = sim.swarm.state[i];
     if (st === TURTLE_STATE.EGG || st === TURTLE_STATE.CARRIED) continue;
-    if (st === TURTLE_STATE.DIVE && !(a.role === ROLES.SHARK && a.submerged)) continue;
+    if (st === TURTLE_STATE.DIVE && !underwaterStrike) continue;
+    const playerId = sim.humanTurtleMap.get(i);
+    if (playerId) {
+      const victim = sim.players.get(playerId);
+      if (!victim || victim.dead || victim.survived || victim.grabImmunity > 0) continue;
+    }
 
     const tx = hX[i];
     const tz = hZ[i];
@@ -319,16 +455,19 @@ export function handlePredatorGrabAttempt(sim, a, payload = {}) {
     return;
   }
 
+  const profile = CARRY_PROFILES[a.role] || CARRY_PROFILES.seagull;
   const humanSocketId = sim.humanTurtleMap.get(bestId);
   if (humanSocketId) {
     const victim = sim.players.get(humanSocketId);
     if (victim && !victim.dead && !victim.survived && victim.grabImmunity <= 0) {
       victim.state = TURTLE_STATE.CARRIED;
       victim.carryStruggle = 0;
+      victim.carryByRole = a.role;
       sim.swarm.state[bestId] = TURTLE_STATE.CARRIED;
       a.carryingId = bestId;
       a.carryingIsHuman = true;
-      a.carryTimer = BALANCE.LIVE_CARRY_SEC;
+      a.carryTimer = profile.durSec;
+      a.preyStruggle = 0;
       if (a.role === ROLES.SEAGULL) {
         a.diving = false;
         a.diveEnergy = Math.max(a.diveEnergy, 55);
@@ -347,10 +486,34 @@ export function handlePredatorGrabAttempt(sim, a, payload = {}) {
     }
   }
 
+  // In Solo Predator mode, ~33% of AI hatchlings are feisty & trigger a live Tug-of-War carry!
+  const isSoloPred = sim.players.size === 1;
+  if (isSoloPred && bestId % 3 === 2) {
+    sim.swarm.state[bestId] = TURTLE_STATE.CARRIED;
+    a.carryingId = bestId;
+    a.carryingIsHuman = false;
+    a.carryTimer = Math.max(1.8, profile.durSec * 0.72);
+    a.preyStruggle = 0;
+    if (a.role === ROLES.SEAGULL) {
+      a.diving = false;
+      a.diveEnergy = Math.max(a.diveEnergy, 55);
+    }
+    sim.io.to(sim.room.code).emit('game_event', {
+      type: 'human_grabbed',
+      predatorId: a.id,
+      predatorRole: a.role,
+      victimId: null,
+      victimName: 'Feisty Hatchling',
+      turtleId: bestId,
+      x: hX[bestId],
+      z: hZ[bestId],
+    });
+    return;
+  }
+
   sim.swarm.markDead(bestId);
   sim.aiDead++;
   a.stats.aiEaten++;
-  const isSoloPred = sim.players.size === 1;
   let penaltyType = 'chew';
   if (isSoloPred) {
     a.eatLockTimer = 0.75;
@@ -384,14 +547,33 @@ export function handlePredatorGrabAttempt(sim, a, payload = {}) {
 
 export function finishCarryKill(sim, predator) {
   const tid = predator.carryingId;
-  const victimId = sim.humanTurtleMap.get(tid);
+  const wasHuman = predator.carryingIsHuman;
+  const victimId = wasHuman ? sim.humanTurtleMap.get(tid) : null;
   const victim = victimId ? sim.players.get(victimId) : null;
   predator.carryingId = -1;
   predator.carryingIsHuman = false;
   predator.carryTimer = 0;
-  predator.eatLockTimer = 1.6;
-  predator.stats.humanCatches++;
+  predator.preyStruggle = 0;
+  predator.eatLockTimer = wasHuman ? 1.6 : 0.75;
   sim.swarm.markDead(tid);
+
+  if (!wasHuman) {
+    sim.aiDead++;
+    predator.stats.aiEaten++;
+    sim.io.to(sim.room.code).emit('game_event', {
+      type: 'ai_eaten',
+      actorId: predator.id,
+      role: predator.role,
+      turtleId: tid,
+      bellyPips: predator.bellyPips,
+      penaltyType: 'chew',
+      x: predator.x,
+      z: predator.z,
+    });
+    return;
+  }
+
+  predator.stats.humanCatches++;
 
   if (victim && !victim.dead) {
     victim.dead = true;
@@ -415,7 +597,7 @@ export function finishCarryKill(sim, predator) {
     }
 
     sim.io.to(sim.room.code).emit('game_event', {
-      type: 'human_eliminated',
+      type: 'human_eliminated', x: victim.x, y: victim.y, z: victim.z,
       predatorId: predator.id,
       predatorName: predator.name,
       victimId: victim.id,
@@ -427,21 +609,23 @@ export function finishCarryKill(sim, predator) {
 }
 
 export function stepPredatorPlayer(sim, a, dt) {
+  a.chaseTimer = Math.max(0, a.chaseTimer - dt);
   const stallMult = a.stuffedTimer > 0 ? 0.45 : a.eatLockTimer > 0 ? 0.62 : 1.0;
-  const camYaw = a.input.yaw || a.yaw;
+  const camYaw = a.input.yaw ?? a.yaw;
   a.pitch = a.input.pitch || 0;
   const prevY = a.y;
 
   const fx = Math.sin(camYaw);
   const fz = Math.cos(camYaw);
-  const rx = Math.cos(camYaw);
-  const rz = -Math.sin(camYaw);
+  // Camera forward is +Z at yaw zero. Screen right is forward cross world up.
+  const rx = -Math.cos(camYaw);
+  const rz = Math.sin(camYaw);
   const wx = fx * a.input.moveZ + rx * a.input.moveX;
   const wz = fz * a.input.moveZ + rz * a.input.moveX;
   const wLen = Math.hypot(wx, wz);
 
   if (a.role === ROLES.SEAGULL) {
-    const steerYaw = camYaw + a.input.moveX * 0.55;
+    const steerYaw = camYaw - a.input.moveX * 0.55;
     let dy = steerYaw - a.yaw;
     while (dy > Math.PI) dy -= Math.PI * 2;
     while (dy < -Math.PI) dy += Math.PI * 2;
@@ -500,6 +684,7 @@ export function stepPredatorPlayer(sim, a, dt) {
       sim.io.to(sim.room.code).emit('game_event', { type: 'crab_burrow', actorId: a.id, burrowed: false, x: a.x, z: a.z });
     }
 
+    a.ambushTime = a.burrowed ? a.ambushTime + dt : 0;
     if (a.burrowed) {
       a.burrowSenseTimer -= dt;
       if (a.burrowSenseTimer <= 0) {
@@ -521,7 +706,7 @@ export function stepPredatorPlayer(sim, a, dt) {
     } else {
       const lateralBoost = Math.abs(a.input.moveX) > Math.abs(a.input.moveZ) ? 1.18 : 1.0;
       const canSprint = a.input.sprint && a.stamina > 4;
-      const speed = (a.burrowed ? 10 : canSprint ? 94 : 66) * lateralBoost * stallMult;
+      const speed = (a.burrowed ? 10 : canSprint ? 94 : 66) * lateralBoost * stallMult * Math.min(1, wLen);
       const tvx = wLen > 0.02 ? (wx / wLen) * speed : 0;
       const tvz = wLen > 0.02 ? (wz / wLen) * speed : 0;
       a.vx += (tvx - a.vx) * Math.min(1, dt * 14.0);
@@ -550,7 +735,7 @@ export function stepPredatorPlayer(sim, a, dt) {
       a.vx *= Math.max(0, 1 - dt * 3.8);
       a.vz *= Math.max(0, 1 - dt * 3.8);
     } else {
-      const speed = (a.input.sprint ? 82 : 54) * (inWet ? 0.72 : 1.0) * stallMult;
+      const speed = (a.input.sprint ? 82 : 54) * (a.chaseTimer > 0 ? 1.3 : 1) * (inWet ? 0.72 : 1.0) * stallMult * Math.min(1, wLen);
       const tvx = wLen > 0.02 ? (wx / wLen) * speed : 0;
       const tvz = wLen > 0.02 ? (wz / wLen) * speed : 0;
       a.vx += (tvx - a.vx) * Math.min(1, dt * 8.5);
@@ -575,7 +760,7 @@ export function stepPredatorPlayer(sim, a, dt) {
     a.y = getBeachHeight(a.x, a.z, sim.layout) + 0.05;
     a.vy = (a.y - prevY) / Math.max(0.008, dt);
   } else if (a.role === ROLES.SHARK) {
-    const steerYaw = camYaw + a.input.moveX * 0.65;
+    const steerYaw = camYaw - a.input.moveX * 0.65;
     let dy = steerYaw - a.yaw;
     while (dy > Math.PI) dy -= Math.PI * 2;
     while (dy < -Math.PI) dy += Math.PI * 2;
@@ -583,7 +768,7 @@ export function stepPredatorPlayer(sim, a, dt) {
     a.yaw += clamp(dy, -4.6 * pivotBoost * dt, 4.6 * pivotBoost * dt);
 
     const wave = getWaveState(sim.matchTime, a.x);
-    a.submerged = Boolean(a.input.dive && a.lungeTimer <= 0);
+    a.submerged = Boolean(a.input.dive && a.lungeTimer <= 0 && a.breachTimer <= 0);
     const crestBonus = Math.abs(a.z - wave.breakCrestZ) < 30 ? 1.26 : 1.0;
 
     if (a.lungeTimer > 0) {
@@ -611,7 +796,13 @@ export function stepPredatorPlayer(sim, a, dt) {
     const targetY = a.submerged
       ? Math.max(floorY, waterY - 12.0)
       : Math.max(floorY, waterY - (a.lungeTimer > 0 ? 3.2 : 5.0));
-    a.y += (targetY - a.y) * Math.min(1, dt * 6.5);
+    if (a.breachTimer > 0) {
+      a.breachTimer = Math.max(0, a.breachTimer - dt);
+      const t = 1 - a.breachTimer / 0.65;
+      a.y = Math.max(floorY, waterY + a.breachDepth * (1 - t) - 5 * t + 64 * t * (1 - t));
+    } else {
+      a.y += (targetY - a.y) * Math.min(1, dt * 6.5);
+    }
     a.vy = (a.y - prevY) / Math.max(0.008, dt);
   }
 

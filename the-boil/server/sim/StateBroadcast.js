@@ -33,9 +33,9 @@ export function buildJoinSnapshot(sim, socketId) {
     mySpawn: actor ? { x: actor.x, y: actor.y, z: actor.z, yaw: actor.yaw } : { x: 0, y: 40, z: -380, yaw: 0 },
     isPredator,
     friends:
-      isTurtle && sim.settings.friendTags !== 'off'
+      isTurtle
         ? Array.from(sim.players.values())
-            .filter((p) => p.role === ROLES.TURTLE && p.id !== socketId)
+            .filter((p) => p.role === ROLES.TURTLE && p.id !== socketId && !p.dead && !p.survived && !p.disconnected)
             .map((p) => ({ id: p.id, name: p.name, shellTint: p.shellTint }))
         : [],
     swarmInit: {
@@ -208,28 +208,22 @@ export function broadcastState(sim) {
     aiAlive: Math.max(0, sim.totalTurtles - sim.aiDead - sim.aiEscaped - humansTotal),
   };
 
-  for (const a of sim.players.values()) {
-    const friendPositions = [];
-    if (a.role === ROLES.TURTLE && sim.settings.friendTags !== 'off') {
-      for (const other of sim.players.values()) {
-        if (other.id === a.id || other.role !== ROLES.TURTLE || other.dead || other.survived) continue;
-        const dist = Math.hypot(other.x - a.x, other.z - a.z);
-        if (sim.settings.friendTags === 'on' || dist < 240) {
-          friendPositions.push({
-            id: other.id,
-            name: other.name,
-            x: Math.round(other.x * 10) / 10,
-            y: Math.round(other.y * 10) / 10,
-            z: Math.round(other.z * 10) / 10,
-            state: other.state,
-            flipped: other.state === TURTLE_STATE.FLIPPED,
-            carried: other.state === TURTLE_STATE.CARRIED,
-          });
-        }
-      }
-    }
+  const active = Array.from(sim.players.values()).filter(p =>
+    !p.dead && !p.survived && !p.isSpectating && !p.disconnected);
+  const turtles = active.filter(p => p.role === ROLES.TURTLE).map(p => ({
+    id: p.id, name: p.name, turtleId: p.turtleId, trailHue: p.trailHue,
+    x: p.x, y: p.y, z: p.z, yaw: p.yaw, state: p.state,
+    flipped: p.state === TURTLE_STATE.FLIPPED,
+    carried: p.state === TURTLE_STATE.CARRIED,
+  }));
+  const viewpoints = active.map(p => ({
+    id: p.id, name: p.name, role: p.role, yaw: p.input.yaw, pitch: p.input.pitch,
+  }));
 
+  for (const a of sim.players.values()) {
+    const friendPositions = a.role === ROLES.TURTLE ? turtles.filter(p => p.id !== a.id) : [];
     sim.io.to(a.id).emit('tick_state', {
+      ...(a.isSpectating ? { viewpoints } : {}),
       ...common,
       me: {
         role: a.role,
@@ -244,12 +238,18 @@ export function broadcastState(sim) {
         surface: a.surface,
         state: a.state,
         eggProgress: Math.round(a.eggProgress * 100) / 100,
+        drafting: !!a.drafting,
+        ambushReady: a.ambushTime >= 1.25,
+        chase: a.chaseTimer || 0,
+        breaching: a.breachTimer > 0,
         stamina: Math.round(a.stamina),
         sprintExhausted: a.sprintExhausted,
         hydration: Math.round(a.hydration),
         diveOxygen: Math.round(a.diveOxygen * 10) / 10,
         selfRightProg: Math.round((a.selfRightProg / BALANCE.SELF_RIGHT_SOLO_SEC) * 100) / 100,
         carryStruggle: Math.round(a.carryStruggle * 100) / 100,
+        carryByRole: a.carryByRole || null,
+        preyStruggle: Math.round((a.preyStruggle || 0) * 100) / 100,
         grabImmunity: Math.round(a.grabImmunity * 10) / 10,
         dead: a.dead,
         survived: a.survived,
