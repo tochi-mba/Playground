@@ -508,7 +508,7 @@ kbd {
 }
 .turtle-tag.offscreen {
   left: max(10px, env(safe-area-inset-left));
-  top: max(56px, calc(env(safe-area-inset-top) + 44px));
+  top: max(118px, calc(env(safe-area-inset-top) + 108px));
 }
 .hud:has(.spectator-bar:not(.hidden)) :is(.hud-bottom-left, .hud-controls-legend, .context-prompt, .director-banner) {
   display: none;
