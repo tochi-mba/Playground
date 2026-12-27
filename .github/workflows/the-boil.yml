@@ -1,0 +1,67 @@
+name: THE BOIL CI
+
+on:
+  push:
+    paths:
+      - 'the-boil/**'
+      - '.github/workflows/the-boil.yml'
+  pull_request:
+    paths:
+      - 'the-boil/**'
+      - '.github/workflows/the-boil.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: the-boil-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-and-build:
+    name: Unit, Integration & Vite Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: the-boil
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: the-boil/package-lock.json
+      - run: npm ci
+      - run: npm run build
+      - run: npm test
+      - run: npm run test:sim
+
+  e2e-webgl:
+    name: Browser WebGL2 & Multiplayer E2E
+    needs: test-and-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: the-boil
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: the-boil/package-lock.json
+      - run: npm ci
+      - run: npm run build
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:e2e
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: the-boil-playwright-report
+          path: |
+            the-boil/playwright-report/
+            the-boil/test-results/
+          if-no-files-found: ignore

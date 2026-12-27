@@ -1,0 +1,8 @@
+node_modules/
+dist/
+certs/
+*.zip
+.DS_Store
+playwright-report/
+test-results/
+__pycache__/

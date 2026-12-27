@@ -1,0 +1,490 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+    />
+    <meta
+      name="description"
+      content="THE BOIL — A photorealistic LAN multiplayer sea turtle hatchling survival game with proximity voice chat, swarm AI, and cross-device play."
+    />
+    <meta name="theme-color" content="#07111a" />
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='16' fill='%2307111a'/%3E%3Cellipse cx='16' cy='17' rx='7' ry='9' fill='%23378e87'/%3E%3Ccircle cx='16' cy='7' r='3' fill='%23d98a3c'/%3E%3C/svg%3E"
+    />
+    <title>THE BOIL — Coastal Survival LAN Game</title>
+    <link rel="stylesheet" href="./styles/main.css" />
+  </head>
+  <body>
+    <canvas id="game-canvas" aria-label="3D moonlit beach world"></canvas>
+
+    <!-- Fullscreen Atmospheric Vignette / Underwater Tint -->
+    <div id="env-overlay" class="env-overlay" aria-hidden="true"></div>
+
+    <!-- SCREEN 1: LIVE 3D START MENU -->
+    <main id="screen-menu" class="screen screen-menu active">
+      <div class="menu-scrim"></div>
+      <div class="menu-content">
+        <p class="eyebrow">LAN MULTIPLAYER · PROXIMITY VOICE</p>
+        <h1 class="display-title">THE BOIL</h1>
+        <p class="lead-copy">
+          One in a thousand reach the deep. Hatch inside a swarm of living sea turtles on a moonlit
+          beach—or hunt from the sky, burrows, and surf.
+        </p>
+
+        <div class="name-row">
+          <label for="player-name-input" class="field-label">Your Name</label>
+          <input
+            id="player-name-input"
+            type="text"
+            maxlength="16"
+            placeholder="Hatchling"
+            autocomplete="off"
+          />
+        </div>
+
+        <nav class="menu-actions" aria-label="Primary actions">
+          <button id="btn-solo" class="btn btn-primary">Solo Play vs AI</button>
+          <button id="btn-host" class="btn btn-secondary">Host LAN Beach</button>
+          <button id="btn-join" class="btn btn-secondary">Join Nearby Beach</button>
+          <div class="menu-subrow">
+            <button id="btn-field-guide" class="btn btn-ghost">Field Guide</button>
+            <button id="btn-settings" class="btn btn-ghost">Settings</button>
+          </div>
+        </nav>
+
+        <div class="biome-switcher" aria-label="Preview beach biome">
+          <button class="biome-chip active" data-biome="florida_moonlight">Florida Moonlight</button>
+          <button class="biome-chip" data-biome="costa_rica_dawn">Costa Rica Dawn</button>
+          <button class="biome-chip" data-biome="galapagos_dusk">Galápagos Cove</button>
+        </div>
+      </div>
+
+      <aside class="menu-meta">
+        <span>2–24 players on Wi-Fi</span>
+        <span>·</span>
+        <span>Phone · Laptop · Controller</span>
+        <span id="menu-controller-status" class="mono-tag hidden"></span>
+        <span>·</span>
+        <a href="/download/the-boil.zip" download="the-boil.zip" class="menu-download-link">Download .ZIP</a>
+      </aside>
+    </main>
+
+    <!-- MODAL: SOLO ROLE PICKER -->
+    <div id="modal-solo" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="solo-title">
+      <div class="modal-panel">
+        <div class="modal-header">
+          <h2 id="solo-title">Choose Your Species</h2>
+          <button class="btn-icon" data-close="modal-solo" aria-label="Close">×</button>
+        </div>
+        <p class="modal-subtitle">Test every animal against 800+ AI hatchlings and wild predators.</p>
+        <div class="solo-role-grid">
+          <button class="role-card" data-solo-role="turtle">
+            <strong>Sea Turtle Hatchling</strong>
+            <span>Blend with the swarm & reach the Sargassum raft</span>
+          </button>
+          <button class="role-card" data-solo-role="seagull">
+            <strong>Laughing Gull</strong>
+            <span>Circle overhead, screech to scatter, dive-grab</span>
+          </button>
+          <button class="role-card" data-solo-role="crab">
+            <strong>Ghost Crab</strong>
+            <span>Scuttle sideways, burrow, ambush loud walkers</span>
+          </button>
+          <button class="role-card" data-solo-role="raccoon">
+            <strong>Coastal Raccoon</strong>
+            <span>Flush seaweed cover & toggle beach lanterns</span>
+          </button>
+          <button class="role-card" data-solo-role="shark">
+            <strong>Blacktip Reef Shark</strong>
+            <span>Cruise breaking surf & ambush swimmers</span>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- MODAL: JOIN NEARBY BEACH -->
+    <div id="modal-join" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="join-title">
+      <div class="modal-panel">
+        <div class="modal-header">
+          <h2 id="join-title">Join Nearby Beach</h2>
+          <button class="btn-icon" data-close="modal-join" aria-label="Close">×</button>
+        </div>
+        <div class="join-code-box">
+          <label for="join-code-input" class="field-label">4-Character Beach Code</label>
+          <div class="join-input-row">
+            <input
+              id="join-code-input"
+              type="text"
+              maxlength="4"
+              placeholder="X7K2"
+              class="code-input"
+              autocomplete="off"
+            />
+            <button id="btn-join-submit" class="btn btn-primary">Connect</button>
+          </div>
+          <p id="join-error" class="error-text"></p>
+        </div>
+        <div class="rooms-list-wrap">
+          <div class="rooms-list-head">
+            <span class="field-label">Active Beaches on This Network</span>
+            <button id="btn-refresh-rooms" class="btn-link">Refresh</button>
+          </div>
+          <div id="nearby-rooms-list" class="nearby-rooms-list">
+            <p class="muted-copy">No public lobbies active yet. Host one from the title screen.</p>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- SCREEN 2: THE NEST PRE-GAME LOBBY -->
+    <section id="screen-lobby" class="screen screen-lobby hidden">
+      <div class="lobby-shell">
+        <header class="lobby-header">
+          <div>
+            <p class="eyebrow">THE NEST · PRE-HATCH LOBBY</p>
+            <h2 class="lobby-title">Beach Code <span id="lobby-code" class="code-badge">----</span></h2>
+          </div>
+          <div class="lobby-header-actions">
+            <button id="btn-leave-lobby" class="btn btn-ghost">Leave</button>
+            <button id="btn-ready" class="btn btn-secondary">Ready Up</button>
+            <button id="btn-start-match" class="btn btn-primary hidden">Hatch!</button>
+          </div>
+        </header>
+
+        <div class="lobby-grid">
+          <!-- Left: Players & Host Match Settings -->
+          <div class="lobby-col glass-panel">
+            <div class="section-head">
+              <h3>Clutch & Hunters</h3>
+              <span id="lobby-player-count" class="mono-tag">1 player</span>
+            </div>
+            <ul id="lobby-player-list" class="player-list"></ul>
+
+            <div class="role-picker">
+              <span class="field-label">Preferred Role</span>
+              <div id="lobby-role-buttons" class="chip-grid">
+                <button class="chip active" data-role="random">Surprise Me</button>
+                <button class="chip" data-role="turtle">Turtle</button>
+                <button class="chip" data-role="seagull">Seagull</button>
+                <button class="chip" data-role="crab">Ghost Crab</button>
+                <button class="chip" data-role="raccoon">Raccoon</button>
+                <button class="chip" data-role="shark">Reef Shark</button>
+              </div>
+            </div>
+
+            <div id="host-settings-panel" class="host-settings">
+              <div class="setting-pair">
+                <label class="field-label" for="setting-mode">Mode</label>
+                <select id="setting-mode">
+                  <option value="classic">Classic Boil (Asymmetric)</option>
+                  <option value="turncoat">Turncoat (Caught → Crab)</option>
+                  <option value="coop">Co-op vs Wild AI</option>
+                </select>
+              </div>
+              <div class="setting-pair">
+                <label class="field-label" for="setting-biome">Beach Biome</label>
+                <select id="setting-biome">
+                  <option value="florida_moonlight">Florida Moonlight</option>
+                  <option value="costa_rica_dawn">Costa Rica Dawn</option>
+                  <option value="galapagos_dusk">Galápagos Cove (Sea Lions)</option>
+                </select>
+              </div>
+              <div class="setting-pair">
+                <label class="field-label" for="setting-swarm">AI Swarm</label>
+                <select id="setting-swarm">
+                  <option value="250">Cozy (250 turtles)</option>
+                  <option value="800" selected>Balanced (800 turtles)</option>
+                  <option value="1500">Chaos (1,500 turtles)</option>
+                </select>
+              </div>
+              <label class="toggle-line">
+                <input type="checkbox" id="setting-chaos" checked />
+                <span>Beach Mines &amp; Artillery (Normandy Chaos)</span>
+              </label>
+              <label class="toggle-line">
+                <input type="checkbox" id="setting-voice-detect" checked />
+                <span>Predator Voice Detection ("Whisper or Die")</span>
+              </label>
+              <label class="toggle-line">
+                <input type="checkbox" id="setting-soft-crab" />
+                <span>Soft Crab Mode (Phobia-friendly silhouettes)</span>
+              </label>
+            </div>
+          </div>
+
+          <!-- Right: QR Code LAN Invite + Live Mic Check -->
+          <div class="lobby-col glass-panel">
+            <div class="section-head">
+              <h3>Scan to join</h3>
+              <div class="qr-toggle">
+                <button id="qr-mode-https" class="mini-tab active">HTTPS (Mic)</button>
+                <button id="qr-mode-http" class="mini-tab">HTTP</button>
+              </div>
+            </div>
+            <button id="hotel-wifi" class="btn btn-secondary hidden" aria-pressed="false">Hotel Wi-Fi</button>
+            <p id="hotel-status" class="muted-copy" role="status"></p>
+            <div class="qr-card">
+              <img id="lan-qr-img" alt="Scan to join this beach" />
+              <div class="qr-meta">
+                <p id="lan-url-text" class="mono-url">Loading LAN IP...</p>
+                <button id="copy-invite" class="btn-link hidden">Copy link</button>
+                <select id="lan-iface-select" aria-label="Choose network interface"></select>
+                <p id="lan-tip-text" class="muted-copy"></p>
+              </div>
+            </div>
+
+            <div class="voice-calibration">
+              <div class="section-head">
+                <h3>Voice & Room Audio</h3>
+                <button id="btn-enable-mic" class="btn-link">Enable Mic</button>
+              </div>
+              <div class="audio-mode-row">
+                <select id="audio-mode-select" aria-label="Audio mode">
+                  <option value="headphones">Headphones (3D Proximity)</option>
+                  <option value="couch">Living Room / Couch Mode</option>
+                  <option value="nomic">No-Mic (Chirps Only)</option>
+                </select>
+                <select id="cluster-select" aria-label="Room cluster">
+                  <option value="A">Room A</option>
+                  <option value="B">Room B</option>
+                  <option value="C">Room C</option>
+                </select>
+              </div>
+              <div class="mic-bar-track" aria-label="Microphone volume meter">
+                <div id="mic-bar-fill" class="mic-bar-fill"></div>
+                <span class="mic-zone z-whisper">WHISPER</span>
+                <span class="mic-zone z-talk">TALK</span>
+                <span class="mic-zone z-loud">ALERT</span>
+              </div>
+              <div class="mic-actions">
+                <button id="btn-calibrate-mic" class="btn btn-ghost btn-sm">Calibrate 3s</button>
+                <label class="toggle-line inline">
+                  <input type="checkbox" id="toggle-ptt" />
+                  <span>PTT (V)</span>
+                </label>
+                <span id="mic-status-text" class="muted-copy">Mic idle</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SCREEN 3: IN-GAME HUD -->
+    <section id="hud" class="hud hidden">
+      <div class="rotate-tip">Turn your phone sideways to play</div>
+      <!-- Top Match Bar -->
+      <div class="hud-top">
+        <div class="hud-pill">
+          <span id="hud-act">ACT I · THE BOIL</span>
+          <span class="sep">·</span>
+          <span id="hud-timer" class="mono-val">00:00</span>
+          <span class="sep">·</span>
+          <span id="hud-alive">0/0 turtles</span>
+          <span id="hud-journey-wrap" class="hud-journey-wrap hidden" title="Distance from Nest to Sargassum Raft">
+            <span class="sep">·</span>
+            <span class="journey-lbl">NEST</span>
+            <span class="journey-track"><span id="hud-journey-fill" class="journey-fill"></span></span>
+            <span class="journey-lbl">RAFT</span>
+          </span>
+        </div>
+        <div class="hud-top-right">
+          <button id="btn-landscape" class="btn-hud-sm hidden">Full screen</button>
+          <button id="btn-hud-sound" class="btn-hud-sm" aria-label="Toggle mute">SFX</button>
+          <button id="btn-hud-settings" class="btn-hud-sm" aria-label="Open settings">Menu</button>
+        </div>
+      </div>
+
+      <!-- Director Banner -->
+      <div id="director-banner" class="director-banner hidden"></div>
+
+      <!-- Egg Hatch Progress Prompt -->
+      <div id="egg-prompt" class="egg-prompt hidden">
+        <p class="egg-kicker">UNDERGROUND · NEST CLUTCH</p>
+        <h3>Crack Your Shell</h3>
+        <button id="btn-hatch" class="touch-hatch" type="button">Tap to crack shell</button>
+        <p class="key-hatch">Mash <kbd>Space</kbd>, wiggle, tap screen, or chirp into mic to hatch with your friends.</p>
+        <div class="egg-bar"><div id="egg-bar-fill"></div></div>
+      </div>
+
+      <!-- Contextual Center Prompt -->
+      <div id="context-prompt" class="context-prompt hidden"></div>
+
+      <!-- Visual Sound Radar (Deaf/HoH & Parity) -->
+      <div id="sound-radar" class="sound-radar hidden" aria-hidden="true"></div>
+      <div id="captions-box" class="captions-box hidden" aria-live="polite"></div>
+      <div id="impact-callout" class="impact-callout hidden" aria-hidden="true"></div>
+
+      <!-- Bottom-Left Status Cluster -->
+      <div class="hud-bottom-left">
+        <div class="mic-ring-wrap">
+          <div id="hud-mic-ring" class="mic-ring"></div>
+          <span id="hud-mic-label">MIC</span>
+        </div>
+
+        <!-- Turtle Meters -->
+        <div id="hud-turtle-meters" class="hud-meters">
+          <div class="meter-row">
+            <span id="stamina-label">STAMINA</span>
+            <div class="meter-track"><div id="bar-stamina" class="meter-fill"></div></div>
+          </div>
+          <div class="meter-row">
+            <span>HYDRATION</span>
+            <div class="meter-track"><div id="bar-hydration" class="meter-fill teal"></div></div>
+          </div>
+          <div id="row-oxygen" class="meter-row hidden">
+            <span>DIVE O2</span>
+            <div class="meter-track"><div id="bar-oxygen" class="meter-fill sky"></div></div>
+          </div>
+        </div>
+
+        <!-- Predator Meters -->
+        <div id="hud-pred-meters" class="hud-meters hidden">
+          <div id="row-pred-belly" class="meter-row">
+            <span>BELLY</span>
+            <div id="belly-pips" class="belly-pips">
+              <span class="pip"></span>
+              <span class="pip"></span>
+              <span class="pip"></span>
+            </div>
+          </div>
+          <div id="row-pred-quota" class="meter-row hidden">
+            <span id="pred-quota-label">HUNT QUOTA 0/20</span>
+            <div class="meter-track"><div id="bar-pred-quota" class="meter-fill"></div></div>
+          </div>
+          <div id="row-pred-gauge" class="meter-row hidden">
+            <span id="pred-gauge-label">STRIKE ALTITUDE</span>
+            <div class="meter-track"><div id="bar-pred-gauge" class="meter-fill teal"></div></div>
+          </div>
+          <div id="hud-pred-status" class="mono-tag">READY TO HUNT</div>
+        </div>
+
+        <div class="chirp-hints">
+          <button class="chirp-btn" data-chirp="1"><kbd>1</kbd> Gull</button>
+          <button class="chirp-btn" data-chirp="2"><kbd>2</kbd> Claw</button>
+          <button class="chirp-btn" data-chirp="3"><kbd>3</kbd> Flip</button>
+          <button class="chirp-btn" data-chirp="4"><kbd>4</kbd> Go!</button>
+        </div>
+      </div>
+
+      <!-- Desktop Key Legend (Compact) -->
+      <div id="hud-controls-legend" class="hud-controls-legend"></div>
+
+      <div id="turtle-tags"></div>
+      <!-- Spectator Bar -->
+      <div id="spectator-bar" class="spectator-bar hidden">
+        <span id="spectator-label">SPECTATING · OCEAN SPIRIT</span>
+        <select id="watch-player" aria-label="Watch a player">
+          <option value="">Beach overview</option>
+        </select>
+        <button id="btn-spirit-chirp" class="btn btn-secondary btn-sm">Fake Chirp (15s)</button>
+        <button id="btn-return-lobby" class="btn btn-ghost btn-sm">Return to Nest</button>
+      </div>
+
+      <!-- Mobile Touch Controls (shown on touch devices or narrow screens) -->
+      <div id="touch-controls" class="touch-controls hidden">
+        <div id="touch-joystick" class="touch-joystick" aria-label="Movement stick">
+          <div id="touch-knob" class="touch-knob"></div>
+        </div>
+        <div class="touch-actions">
+          <button id="tbtn-blend" class="tbtn">AI<br />CAMO</button>
+          <button id="tbtn-tuck" class="tbtn">TUCK</button>
+          <button id="tbtn-interact" class="tbtn">FLIP<br />/USE</button>
+          <button id="tbtn-primary" class="tbtn primary">SPRINT<br />/GRAB</button>
+          <button id="tbtn-dive" class="tbtn">DIVE<br />/FLY</button>
+          <button id="tbtn-gyro" class="tbtn mini">GYRO</button>
+        </div>
+      </div>
+
+      <!-- F3 Debug Telemetry Overlay -->
+      <pre id="debug-hud" class="debug-hud hidden"></pre>
+    </section>
+
+    <!-- SCREEN 4: END-OF-ROUND DOCUMENTARY AWARDS -->
+    <section id="screen-end" class="screen screen-end hidden">
+      <div class="end-panel glass-panel">
+        <p class="eyebrow">NATURE DOCUMENTARY SUMMARY</p>
+        <h2 id="end-headline" class="display-title sm">Turtles Reached the Deep</h2>
+        <p id="end-stats-line" class="lead-copy"></p>
+        <div id="awards-grid" class="awards-grid"></div>
+        <div class="end-actions">
+          <button id="btn-rematch" class="btn btn-primary">Next Beach!</button>
+          <button id="btn-end-lobby" class="btn btn-secondary">Back to Nest</button>
+          <button id="btn-end-menu" class="btn btn-ghost">Main Menu</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- MODAL: FIELD GUIDE -->
+    <div id="modal-guide" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="guide-title">
+      <div class="modal-panel wide">
+        <div class="modal-header">
+          <h2 id="guide-title">Coastal Wildlife Field Guide</h2>
+          <button class="btn-icon" data-close="modal-guide" aria-label="Close">×</button>
+        </div>
+        <div id="field-guide-grid" class="field-guide-grid"></div>
+      </div>
+    </div>
+
+    <!-- MODAL: SETTINGS & COMFORT -->
+    <div id="modal-settings" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+      <div class="modal-panel">
+        <div class="modal-header">
+          <h2 id="settings-title">Settings, Controls & Comfort</h2>
+          <button class="btn-icon" data-close="modal-settings" aria-label="Close">×</button>
+        </div>
+        <div class="settings-list">
+          <div class="setting-pair">
+            <label for="opt-quality" class="field-label">Graphics quality</label>
+            <select id="opt-quality">
+              <option value="ultra">Ultra (High-DPI + Full Shadows)</option>
+              <option value="balanced" selected>Balanced</option>
+              <option value="laptop">Laptop / Mobile (Max Battery)</option>
+            </select>
+          </div>
+          <div class="setting-pair">
+            <label for="opt-fov" class="field-label">Field of View (<span id="opt-fov-val">62</span>°)</label>
+            <input id="opt-fov" type="range" min="54" max="88" value="62" />
+          </div>
+          <div class="setting-pair">
+            <label for="opt-bob" class="field-label">Camera Bob (<span id="opt-bob-val">60</span>%)</label>
+            <input id="opt-bob" type="range" min="0" max="100" value="60" />
+          </div>
+          <div class="setting-pair">
+            <label for="opt-vol" class="field-label">Ocean & Foley Volume (<span id="opt-vol-val">80</span>%)</label>
+            <input id="opt-vol" type="range" min="0" max="100" value="80" />
+          </div>
+          <div class="setting-pair">
+            <label for="opt-rumble" class="field-label">Controller Rumble (<span id="opt-rumble-val">70</span>%)</label>
+            <input id="opt-rumble" type="range" min="0" max="100" value="70" />
+          </div>
+          <label class="toggle-line">
+            <input type="checkbox" id="opt-trackpad" />
+            <span>Trackpad mode (A/D steer, Q/E look, no mouse needed)</span>
+          </label>
+          <label class="toggle-line">
+            <input type="checkbox" id="opt-soft-crab" />
+            <span>Soft Crab Mode (Phobia-friendly rounded crab silhouettes)</span>
+          </label>
+          <label class="toggle-line">
+            <input type="checkbox" id="opt-spiderverse" checked />
+            <span>Spider-Verse × Realism Style (Halftone, Action Lines &amp; Impact Pop)</span>
+          </label>
+          <label class="toggle-line">
+            <input type="checkbox" id="opt-sound-radar" checked />
+            <span>Sound radar and captions</span>
+          </label>
+          <button id="btn-recenter-gyro" class="btn btn-ghost btn-sm">Recenter Phone Gyroscope</button>
+          <button id="btn-settings-leave" class="btn btn-ghost btn-sm">Return to Main Menu</button>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="./src/main.js"></script>
+  </body>
+</html>
