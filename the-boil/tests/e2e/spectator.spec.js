@@ -48,8 +48,12 @@ test('turtle tags and post-elimination player camera on a landscape phone', asyn
     server.io.to(code).emit('game_event', { type: 'wild_kill', x: 4, z: -298 });
     await page.waitForTimeout(900);
     await page.screenshot({ path: test.info().outputPath('boil-tags.jpg') });
+    host.state = TURTLE_STATE.FLIPPED;
+    host.grabImmunity = 0;
+    sim.swarm.state[host.turtleId] = host.state;
     sim._aiPredatorBite({ role: 'shark', x: host.x, z: host.z, id: 'wild' }, 2);
     sim.stepTick();
+    expect(host.isSpectating).toBe(true);
     const picker = page.locator('#watch-player');
     await expect(picker).toBeVisible();
     await picker.selectOption(guest.id);
