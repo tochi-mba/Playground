@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>DRUM DECK — Controller Studio Drum Kit</title>
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230d1016'/%3E%3Ccircle cx='16' cy='16' r='10' fill='none' stroke='%23f59e0b' stroke-width='3'/%3E%3Ccircle cx='16' cy='16' r='4' fill='%2338bdf8'/%3E%3C/svg%3E"
+    />
+    <link rel="stylesheet" href="./src/styles.css" />
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <!-- Top Studio Header -->
+      <header class="topbar">
+        <div class="brand-cluster">
+          <div class="brand-mark" aria-hidden="true"></div>
+          <div>
+            <h1 class="brand-title">DRUM DECK</h1>
+            <p class="brand-sub">CONTROLLER STUDIO</p>
+          </div>
+          <div id="pad-status" class="status-pill disconnected" title="Move a stick or press any button on your controller">
+            <span class="led-dot"></span>
+            <span id="pad-status-text">Press any controller button</span>
+          </div>
+        </div>
+
+        <div class="header-controls">
+          <div class="ctl-group">
+            <label for="kit-select">KIT</label>
+            <select id="kit-select" aria-label="Select drum kit"></select>
+            <button id="btn-save-kit" class="btn btn-amber btn-sm" title="Save current pad setup as a Custom Kit">+ Save Kit</button>
+          </div>
+
+          <div class="ctl-group">
+            <label for="profile-select">CONTROLS</label>
+            <select id="profile-select" aria-label="Select controller layout"></select>
+          </div>
+
+          <div class="ctl-group glyph-toggle" role="group" aria-label="Button glyph style">
+            <button class="glyph-btn active" data-glyph="playstation">PS</button>
+            <button class="glyph-btn" data-glyph="xbox">Xbox</button>
+            <button class="glyph-btn" data-glyph="switch">NS</button>
+          </div>
+
+          <div class="ctl-group compact">
+            <label for="reverb-size">ROOM</label>
+            <select id="reverb-size" aria-label="Reverb room size">
+              <option value="booth">Booth</option>
+              <option value="studio" selected>Studio</option>
+              <option value="room">Room</option>
+              <option value="arena">Arena</option>
+            </select>
+            <input id="reverb-wet" type="range" min="0" max="0.8" step="0.01" value="0.24" title="Reverb mix" />
+          </div>
+
+          <div class="ctl-group compact">
+            <label for="master-vol">OUT</label>
+            <input id="master-vol" type="range" min="0" max="1.25" step="0.01" value="0.88" title="Master volume" />
+          </div>
+
+          <button id="btn-rumble" class="btn btn-ghost btn-sm active" title="Toggle controller haptic rumble">Vibe</button>
+          <canvas id="scope-canvas" width="128" height="36" aria-label="Live audio waveform"></canvas>
+        </div>
+      </header>
+
+      <!-- Main Studio Workspace -->
+      <main class="workspace">
+        <section class="stage-pane">
+          <div class="stage-head">
+            <div class="stage-hint">
+              Click drums, use your controller, or <strong>drag &amp; drop .WAV / .MP3 / .OGG</strong> onto any drum to load your own sample.
+            </div>
+            <div class="motion-cluster">
+              <button id="btn-motion" class="btn btn-ghost btn-sm" title="Connect PlayStation Gyro Swing & Touchpad via WebHID">Motion / Pad</button>
+              <label class="swing-ctl" title="Swing Threshold (1 = ultra-sensitive flick, 100 = hard deliberate swing)">
+                <span>SWING</span>
+                <input id="swing-thresh" type="range" min="1" max="100" step="1" value="45" />
+                <span id="swing-val" class="swing-val">45</span>
+                <div class="swing-meter" aria-hidden="true">
+                  <div id="swing-bar" class="swing-bar"></div>
+                  <div id="swing-line" class="swing-line"></div>
+                </div>
+              </label>
+              <div id="last-hit-badge" class="last-hit-badge">Ready</div>
+            </div>
+          </div>
+
+          <div id="kit-stage" class="kit-stage"></div>
+          <div id="controller-map" class="controller-map"></div>
+        </section>
+
+        <aside id="inspector-panel" class="inspector-pane"></aside>
+      </main>
+
+      <!-- Bottom Groove Strip: Metronome, Loop Recorder & Quick Kit Banks -->
+      <footer class="groove-bar">
+        <div class="groove-section">
+          <button id="btn-metro" class="btn btn-ghost btn-sm">Click</button>
+          <div class="bpm-box">
+            <button id="btn-bpm-down" class="mini-step" aria-label="Decrease BPM">−</button>
+            <input id="bpm-input" type="number" min="40" max="220" value="112" aria-label="BPM" />
+            <span class="bpm-lbl">BPM</span>
+            <button id="btn-bpm-up" class="mini-step" aria-label="Increase BPM">+</button>
+          </div>
+          <button id="btn-tap-tempo" class="btn btn-ghost btn-sm">Tap</button>
+          <div class="beat-leds" id="beat-leds" aria-hidden="true">
+            <span></span><span></span><span></span><span></span>
+          </div>
+        </div>
+
+        <div class="groove-section">
+          <button id="btn-loop-rec" class="btn btn-coral btn-sm">● Rec</button>
+          <button id="btn-loop-play" class="btn btn-cyan btn-sm">▶ Play</button>
+          <button id="btn-loop-overdub" class="btn btn-ghost btn-sm">Overdub</button>
+          <button id="btn-loop-clear" class="btn btn-ghost btn-sm">Clear</button>
+          <select id="loop-bars" class="mini-select" aria-label="Loop bar count">
+            <option value="2" selected>2 Bars</option>
+            <option value="4">4 Bars</option>
+            <option value="8">8 Bars</option>
+          </select>
+          <label class="inline-check">
+            <input id="loop-quantize" type="checkbox" checked />
+            <span>1/16 Q</span>
+          </label>
+          <div class="loop-progress-track">
+            <div id="loop-progress-fill" class="loop-progress-fill"></div>
+          </div>
+          <span id="loop-status" class="loop-status">0 hits</span>
+        </div>
+
+        <div class="groove-section kit-banks" id="quick-kit-banks" aria-label="Quick kit selector"></div>
+      </footer>
+    </div>
+
+    <!-- Modal: Save Custom Kit -->
+    <div id="modal-save-kit" class="modal hidden" role="dialog" aria-modal="true">
+      <div class="modal-card">
+        <h3>Save Custom Kit</h3>
+        <p class="muted">Saves every pad's kit/voice mix, custom audio samples, tuning, pan, decay, choke group, and room reverb.</p>
+        <input id="custom-kit-name" type="text" maxlength="32" placeholder="e.g. Late Night 808 + Maple" />
+        <div class="modal-actions">
+          <button id="btn-cancel-save-kit" class="btn btn-ghost">Cancel</button>
+          <button id="btn-confirm-save-kit" class="btn btn-amber">Save Kit</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Toast Notification -->
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+    <script type="module" src="./src/main.js"></script>
+  </body>
+</html>

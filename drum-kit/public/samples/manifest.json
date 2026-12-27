@@ -1,0 +1,89 @@
+{
+  "generatedAt": "2026-12-27T01:41:01.504Z",
+  "kits": {
+    "acoustic_maple": {
+      "kick": "./samples/acoustic_maple/kick.mp3",
+      "snare": "./samples/acoustic_maple/snare.mp3",
+      "rimshot": "./samples/acoustic_maple/rimshot.wav",
+      "clap": "./samples/acoustic_maple/clap.wav",
+      "hihat_closed": "./samples/acoustic_maple/hihat_closed.mp3",
+      "hihat_open": "./samples/acoustic_maple/hihat_open.wav",
+      "hihat_pedal": "./samples/acoustic_maple/hihat_pedal.wav",
+      "tom_high": "./samples/acoustic_maple/tom_high.mp3",
+      "tom_mid": "./samples/acoustic_maple/tom_mid.mp3",
+      "tom_floor": "./samples/acoustic_maple/tom_floor.mp3",
+      "crash": "./samples/acoustic_maple/crash.wav",
+      "ride": "./samples/acoustic_maple/ride.wav"
+    },
+    "tr808_hiphop": {
+      "kick": "./samples/tr808_hiphop/kick.wav",
+      "snare": "./samples/tr808_hiphop/snare.wav",
+      "rimshot": "./samples/tr808_hiphop/rimshot.wav",
+      "clap": "./samples/tr808_hiphop/clap.wav",
+      "hihat_closed": "./samples/tr808_hiphop/hihat_closed.wav",
+      "hihat_open": "./samples/tr808_hiphop/hihat_open.wav",
+      "hihat_pedal": "./samples/tr808_hiphop/hihat_pedal.wav",
+      "tom_high": "./samples/tr808_hiphop/tom_high.wav",
+      "tom_mid": "./samples/tr808_hiphop/tom_mid.wav",
+      "tom_floor": "./samples/tr808_hiphop/tom_floor.wav",
+      "crash": "./samples/tr808_hiphop/crash.wav",
+      "ride": "./samples/tr808_hiphop/ride.wav"
+    },
+    "tr909_house": {
+      "kick": "./samples/tr909_house/kick.wav",
+      "snare": "./samples/tr909_house/snare.wav",
+      "rimshot": "./samples/tr909_house/rimshot.wav",
+      "clap": "./samples/tr909_house/clap.wav",
+      "hihat_closed": "./samples/tr909_house/hihat_closed.wav",
+      "hihat_open": "./samples/tr909_house/hihat_open.wav",
+      "hihat_pedal": "./samples/tr909_house/hihat_pedal.wav",
+      "tom_high": "./samples/tr909_house/tom_high.wav",
+      "tom_mid": "./samples/tr909_house/tom_mid.wav",
+      "tom_floor": "./samples/tr909_house/tom_floor.wav",
+      "crash": "./samples/tr909_house/crash.wav",
+      "ride": "./samples/tr909_house/ride.wav"
+    },
+    "lofi_vinyl": {
+      "kick": "./samples/lofi_vinyl/kick.wav",
+      "snare": "./samples/lofi_vinyl/snare.wav",
+      "rimshot": "./samples/lofi_vinyl/rimshot.wav",
+      "clap": "./samples/lofi_vinyl/clap.wav",
+      "hihat_closed": "./samples/lofi_vinyl/hihat_closed.wav",
+      "hihat_open": "./samples/lofi_vinyl/hihat_open.wav",
+      "hihat_pedal": "./samples/lofi_vinyl/hihat_pedal.wav",
+      "tom_high": "./samples/lofi_vinyl/tom_high.wav",
+      "tom_mid": "./samples/lofi_vinyl/tom_mid.wav",
+      "tom_floor": "./samples/lofi_vinyl/tom_floor.wav",
+      "crash": "./samples/lofi_vinyl/crash.wav",
+      "ride": "./samples/lofi_vinyl/ride.wav"
+    },
+    "arena_rock": {
+      "kick": "./samples/arena_rock/kick.wav",
+      "snare": "./samples/arena_rock/snare.wav",
+      "rimshot": "./samples/arena_rock/rimshot.wav",
+      "clap": "./samples/arena_rock/clap.wav",
+      "hihat_closed": "./samples/arena_rock/hihat_closed.wav",
+      "hihat_open": "./samples/arena_rock/hihat_open.wav",
+      "hihat_pedal": "./samples/arena_rock/hihat_pedal.wav",
+      "tom_high": "./samples/arena_rock/tom_high.wav",
+      "tom_mid": "./samples/arena_rock/tom_mid.mp3",
+      "tom_floor": "./samples/arena_rock/tom_floor.wav",
+      "crash": "./samples/arena_rock/crash.wav",
+      "ride": "./samples/arena_rock/ride.wav"
+    },
+    "afrobeats_perc": {
+      "kick": "./samples/afrobeats_perc/kick.wav",
+      "snare": "./samples/afrobeats_perc/snare.wav",
+      "rimshot": "./samples/afrobeats_perc/rimshot.wav",
+      "clap": "./samples/afrobeats_perc/clap.wav",
+      "hihat_closed": "./samples/afrobeats_perc/hihat_closed.wav",
+      "hihat_open": "./samples/afrobeats_perc/hihat_open.wav",
+      "hihat_pedal": "./samples/afrobeats_perc/hihat_pedal.mp3",
+      "tom_high": "./samples/afrobeats_perc/tom_high.wav",
+      "tom_mid": "./samples/afrobeats_perc/tom_mid.wav",
+      "tom_floor": "./samples/afrobeats_perc/tom_floor.wav",
+      "crash": "./samples/afrobeats_perc/crash.wav",
+      "ride": "./samples/afrobeats_perc/ride.wav"
+    }
+  }
+}

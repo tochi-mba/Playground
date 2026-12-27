@@ -1,0 +1,15 @@
+{
+  "name": "drum-deck",
+  "version": "1.0.0",
+  "description": "Controller-playable low-latency web drum kit studio with DS4Windows support, 6 synthesized kits, hybrid per-pad mixing, custom audio samples, and live loop recording.",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --port 3001 --host",
+    "build": "vite build",
+    "start": "node server.js",
+    "test": "node --test tests/*.test.js"
+  },
+  "devDependencies": {
+    "vite": "^8.4.6"
+  }
+}
