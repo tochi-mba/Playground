@@ -14,6 +14,7 @@ import {
   getBeachHeight,
   getWaterHeight,
   getWaveState,
+  isInsideKelpBed,
   isInsideSeaOats,
   isInsideSeaweed,
   resolveObstacleCollision,
@@ -441,7 +442,8 @@ export function handlePredatorGrabAttempt(sim, a, payload = {}) {
     if (a.role === ROLES.SHARK && tz < waveAtPred.swashZ - 6) continue;
     if (a.role === ROLES.SEAGULL && (isInsideSeaweed(tx, tz, sim.layout) || isInsideSeaOats(tx, tz, sim.layout))) continue;
 
-    const effRadius = st === TURTLE_STATE.TUCK ? (a.role === ROLES.SEAGULL ? baseRadius * 0.42 : baseRadius * 0.65) : baseRadius;
+    let effRadius = st === TURTLE_STATE.TUCK ? (a.role === ROLES.SEAGULL ? baseRadius * 0.42 : baseRadius * 0.65) : baseRadius;
+    if (a.role === ROLES.SHARK && isInsideKelpBed(tx, tz, sim.layout)) effRadius *= 0.58;
     const d = distPointToSegment2D(tx, tz, sx, sz, ex, ez);
     if (d < Math.min(bestDist, effRadius)) {
       bestDist = d;
@@ -700,7 +702,7 @@ export function stepPredatorPlayer(sim, a, dt) {
       a.y < waterY + 12.0
     ) {
       if (a.wetFeathersTimer <= 0.1) {
-        sim.io.to(sim.room.code).emit('game_event', { type: 'wave_tumble', x: a.x, z: a.z });
+        sim.io.to(a.id).emit('game_event', { type: 'wave_tumble', x: a.x, z: a.z });
       }
       a.wetFeathersTimer = 2.0;
     }

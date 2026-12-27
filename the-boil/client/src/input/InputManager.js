@@ -9,6 +9,119 @@ export function applyRadialDeadzone(x, y, deadzone = 0.13) {
 }
 
 /**
+ * Classifies a Web Gamepad API id string into playstation | switch | xbox.
+ */
+export function detectGamepadType(id = '') {
+  const low = String(id || '').toLowerCase();
+  if (
+    low.includes('dualsense') ||
+    low.includes('dualshock') ||
+    low.includes('playstation') ||
+    low.includes('054c') ||
+    low.includes('wireless controller')
+  ) {
+    return 'playstation';
+  }
+  if (low.includes('switch') || low.includes('pro controller') || low.includes('057e')) {
+    return 'switch';
+  }
+  return 'xbox';
+}
+
+/**
+ * Reads left/right stick axes safely for both XInput/standard gamepads
+ * and raw Windows DirectInput DualShock 4 / DualSense controllers (where L2/R2
+ * rest at -1.0 on axes[3..4] and right stick Y lives on axes[5]).
+ */
+export function readGamepadAxes(gp) {
+  const axes = gp?.axes || [];
+  if (gp?.mapping === 'standard' || axes.length <= 4) {
+    return {
+      lx: axes[0] || 0,
+      ly: axes[1] || 0,
+      rx: axes[2] || 0,
+      ry: axes[3] || 0,
+    };
+  }
+  return {
+    lx: axes[0] || 0,
+    ly: axes[1] || 0,
+    rx: axes[2] || 0,
+    ry: axes[5] || 0,
+  };
+}
+
+function isXInputLike(gp) {
+  const low = String(gp?.id || '').toLowerCase();
+  return low.includes('xinput') || low.includes('xbox') || low.includes('045e');
+}
+
+function isGamepadActive(gp, baselines) {
+  if (!gp) return false;
+  const buttons = gp.buttons || [];
+  for (let i = 0; i < buttons.length; i++) {
+    const b = buttons[i];
+    if (!b) continue;
+    if (b.pressed) return true;
+    if ((i === 6 || i === 7) && (b.value || 0) > 0.25) return true;
+  }
+  const { lx, ly, rx, ry } = readGamepadAxes(gp);
+  if (Math.hypot(lx, ly) > 0.16 || Math.hypot(rx, ry) > 0.16) return true;
+  const base = baselines?.get?.(gp.index);
+  if (base) {
+    if (
+      Math.abs(lx - base.lx) > 0.06 ||
+      Math.abs(ly - base.ly) > 0.06 ||
+      Math.abs(rx - base.rx) > 0.06 ||
+      Math.abs(ry - base.ry) > 0.06
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Selects the single active controller from navigator.getGamepads() so DS4Windows
+ * dual-device setups (raw Bluetooth DualShock 4 + virtual Xbox 360) never lock
+ * onto an idle slot 0 or double-fire movement/actions when HidHide is off.
+ */
+export function selectActiveGamepad(gamepads, prevActiveIdx = null, baselines = null) {
+  const connected = [];
+  if (gamepads) {
+    for (let i = 0; i < gamepads.length; i++) {
+      const gp = gamepads[i];
+      if (gp && gp.connected) connected.push(gp);
+    }
+  }
+  if (connected.length === 0) return null;
+
+  const active = connected.filter((gp) => isGamepadActive(gp, baselines));
+  if (active.length > 0) {
+    const stdActive = active.filter((gp) => gp.mapping === 'standard');
+    if (stdActive.length > 0) {
+      if (prevActiveIdx !== null) {
+        const keep = stdActive.find((gp) => gp.index === prevActiveIdx);
+        if (keep) return keep;
+      }
+      const xinput = stdActive.find((gp) => isXInputLike(gp));
+      return xinput || stdActive[0];
+    }
+    if (prevActiveIdx !== null) {
+      const keep = active.find((gp) => gp.index === prevActiveIdx);
+      if (keep) return keep;
+    }
+    return active[0];
+  }
+
+  if (prevActiveIdx !== null) {
+    const keep = connected.find((gp) => gp.index === prevActiveIdx);
+    if (keep) return keep;
+  }
+  return connected.find((gp) => gp.mapping === 'standard') || connected[0];
+}
+
+/**
  * Unified cross-platform input manager:
  * - Desktop KB + Mouse (safe Pointer Lock + automatic click-drag orbit fallback)
  * - 100% Trackpad-Only Mode (W/S move, A/D steer, Q/E or Arrows orbit)
@@ -32,9 +145,15 @@ export class InputManager {
     this.gyroBaseAngle = null;
     this.gyroSteer = 0;
     this.gamepadType = 'none';
+    this._activeGamepadIndex = null;
+    this._activeGamepadId = '';
+    this._gpBaselines = new Map();
+    this._stickWiggleDir = 0;
+    this._lastWiggleTapAt = 0;
     this.isTouchDevice =
       typeof window !== 'undefined' &&
-      ('ontouchstart' in window || (typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0));
+      (Boolean(window.matchMedia?.('(pointer: coarse)')?.matches) ||
+        ('ontouchstart' in window && window.innerWidth <= 1024));
 
     this.mouseDown = false;
     this._dragLook = { active: false, lastX: 0, lastY: 0, moved: false };
@@ -271,23 +390,22 @@ export class InputManager {
     window.addEventListener('pointercancel', endTouchLook);
 
     // Gamepad connect / disconnect
-    window.addEventListener('gamepadconnected', (e) => {
-      const id = (e.gamepad.id || '').toLowerCase();
-      if (id.includes('dualsense') || id.includes('dualshock') || id.includes('playstation') || id.includes('054c')) {
-        this.gamepadType = 'playstation';
-      } else if (id.includes('switch') || id.includes('pro controller') || id.includes('057e')) {
-        this.gamepadType = 'switch';
-      } else {
-        this.gamepadType = 'xbox';
-      }
-      this.callbacks.onGamepadChange?.(this.gamepadType);
+    window.addEventListener('gamepadconnected', () => {
+      this.pollGamepadPresence();
     });
-    window.addEventListener('gamepaddisconnected', () => {
-      this.gamepadType = 'none';
+    window.addEventListener('gamepaddisconnected', (e) => {
+      const idx = e?.gamepad?.index;
+      if (idx !== undefined) {
+        this._gpBaselines.delete(idx);
+        this._prevGpButtons.delete(idx);
+        if (this._activeGamepadIndex === idx) {
+          this._activeGamepadIndex = null;
+          this._activeGamepadId = '';
+        }
+      }
       this.state.moveX = 0;
       this.state.moveZ = 0;
-      this._prevGpButtons.clear();
-      this.callbacks.onGamepadChange?.('none');
+      this.pollGamepadPresence();
     });
 
     // Orientation-aware relative gyroscope listener (works in both Portrait & Landscape!)
@@ -395,20 +513,46 @@ export class InputManager {
     window.addEventListener('orientationchange', this.resetTouch);
   }
 
+  pollGamepadPresence() {
+    if (typeof navigator === 'undefined' || !navigator.getGamepads) return null;
+    const gps = navigator.getGamepads() || [];
+    for (let i = 0; i < gps.length; i++) {
+      const gp = gps[i];
+      if (!gp || !gp.connected) continue;
+      if (!this._gpBaselines.has(gp.index)) {
+        this._gpBaselines.set(gp.index, readGamepadAxes(gp));
+      }
+    }
+    const chosen = selectActiveGamepad(gps, this._activeGamepadIndex, this._gpBaselines);
+    const nextType = chosen ? detectGamepadType(chosen.id) : 'none';
+    const nextIdx = chosen ? chosen.index : null;
+    const nextId = chosen ? chosen.id || '' : '';
+    const changed = nextType !== this.gamepadType || nextIdx !== this._activeGamepadIndex;
+    this._activeGamepadIndex = nextIdx;
+    this._activeGamepadId = nextId;
+    if (nextType !== this.gamepadType) {
+      this.gamepadType = nextType;
+      this.callbacks.onGamepadChange?.(nextType, nextId);
+    } else if (changed && chosen) {
+      this.callbacks.onGamepadChange?.(nextType, nextId);
+    }
+    return chosen;
+  }
+
   rumble(durationMs = 80, weak = 0.25, strong = 0.4) {
     if (this.rumbleScale <= 0.01 || typeof navigator === 'undefined') return;
     const gps = navigator.getGamepads?.() || [];
-    for (const gp of gps) {
-      if (gp?.vibrationActuator) {
-        gp.vibrationActuator
-          .playEffect('dual-rumble', {
-            duration: durationMs,
-            weakMagnitude: weak * this.rumbleScale,
-            strongMagnitude: strong * this.rumbleScale,
-          })
-          .catch(() => {});
-        break;
-      }
+    const target =
+      (this._activeGamepadIndex !== null ? gps[this._activeGamepadIndex] : null) ||
+      Array.from(gps).find((gp) => gp?.vibrationActuator);
+    if (target?.vibrationActuator) {
+      target.vibrationActuator
+        .playEffect('dual-rumble', {
+          duration: durationMs,
+          weakMagnitude: weak * this.rumbleScale,
+          strongMagnitude: strong * this.rumbleScale,
+        })
+        .catch(() => {});
     }
   }
 
@@ -453,41 +597,89 @@ export class InputManager {
       this.yaw -= this.gyroSteer * dt * 2.2;
     }
 
-    // Gamepad polling with per-button edge detection (fires once per press, never spams every frame!)
-    const gps = typeof navigator !== 'undefined' && navigator.getGamepads ? navigator.getGamepads() : [];
-    for (const gp of gps) {
-      if (!gp || !gp.connected) continue;
-      const [lx, ly] = applyRadialDeadzone(gp.axes[0] || 0, gp.axes[1] || 0, 0.13);
-      const [rx, ry] = applyRadialDeadzone(gp.axes[2] || 0, gp.axes[3] || 0, 0.13);
+    // Smart multi-gamepad selection (DS4Windows / PlayStation / Xbox / Switch safe!)
+    let gpRockSide = 0;
+    const gp = this.pollGamepadPresence();
+    if (gp && gp.connected) {
+      const rawAxes = readGamepadAxes(gp);
+      const [lx, ly] = applyRadialDeadzone(rawAxes.lx, rawAxes.ly, 0.13);
+      const [rx, ry] = applyRadialDeadzone(rawAxes.rx, rawAxes.ry, 0.13);
       mx += lx;
       mz -= ly;
-      // Smooth quadratic aim curve on right stick
-      const rxCurve = Math.sign(rx) * rx * rx;
-      const ryCurve = Math.sign(ry) * ry * ry;
-      const [minP, maxP] = this.callbacks.getPitchLimits ? this.callbacks.getPitchLimits() : [-0.85, 0.85];
-      this.yaw -= rxCurve * dt * 3.1;
-      this.pitch = Math.max(minP, Math.min(maxP, this.pitch + ryCurve * dt * 2.1));
 
-      if (gp.buttons[7]?.value > 0.3) sprint = true;
-      if (gp.buttons[4]?.pressed) blend = true;
-      if (gp.buttons[1]?.pressed) tuck = true;
-      if (gp.buttons[0]?.pressed) dive = true;
-      if (gp.buttons[5]?.pressed) attack = true;
+      // Responsive smooth aim curve (1.45 power feels crisp near center & snappy at full tilt)
+      const rxCurve = Math.sign(rx) * Math.pow(Math.abs(rx), 1.45);
+      const ryCurve = Math.sign(ry) * Math.pow(Math.abs(ry), 1.45);
+      const [minP, maxP] = this.callbacks.getPitchLimits ? this.callbacks.getPitchLimits() : [-0.85, 0.85];
+      this.yaw -= rxCurve * dt * 3.4;
+      this.pitch = Math.max(minP, Math.min(maxP, this.pitch + ryCurve * dt * 2.2));
+
+      if (Math.abs(lx) > 0.35) gpRockSide = lx < 0 ? -1 : 1;
+
+      const isEgg = Boolean(this.callbacks.isEggMode?.());
+      const isPred = Boolean(this.callbacks.isPredator?.());
+      if (isEgg) {
+        const dominant = Math.abs(lx) >= Math.abs(ly) ? lx : ly;
+        const dir = dominant > 0.55 ? 1 : dominant < -0.55 ? -1 : 0;
+        const nowMs = Date.now();
+        if (dir !== 0 && dir !== this._stickWiggleDir && nowMs - this._lastWiggleTapAt >= 180) {
+          this._stickWiggleDir = dir;
+          this._lastWiggleTapAt = nowMs;
+          this.state.hatchTap = true;
+          this.callbacks.onHatchTap?.();
+        } else if (dir === 0 && Math.abs(dominant) < 0.25) {
+          this._stickWiggleDir = 0;
+        }
+      }
+
+      const btns = gp.buttons || [];
+      const b0 = Boolean(btns[0]?.pressed); // Cross / A
+      const b1 = Boolean(btns[1]?.pressed); // Circle / B
+      const b2 = Boolean(btns[2]?.pressed); // Square / X
+      const b3 = Boolean(btns[3]?.pressed); // Triangle / Y
+      const l1 = Boolean(btns[4]?.pressed); // L1 / LB
+      const r1 = Boolean(btns[5]?.pressed); // R1 / RB
+      const l2 = (btns[6]?.value || 0) > 0.25 || Boolean(btns[6]?.pressed); // L2 / LT
+      const r2 = (btns[7]?.value || 0) > 0.25 || Boolean(btns[7]?.pressed); // R2 / RT
+      const l3 = Boolean(btns[10]?.pressed);
+      const dUp = Boolean(btns[12]?.pressed);
+      const dDown = Boolean(btns[13]?.pressed);
+      const dLeft = Boolean(btns[14]?.pressed);
+      const dRight = Boolean(btns[15]?.pressed);
 
       const prev = this._prevGpButtons.get(gp.index) || {};
-      const b0 = Boolean(gp.buttons[0]?.pressed);
-      const b2 = Boolean(gp.buttons[2]?.pressed);
-      const b3 = Boolean(gp.buttons[3]?.pressed);
-      const b5 = Boolean(gp.buttons[5]?.pressed);
 
-      if (b0 && !prev.b0) this.callbacks.onHatchTap?.();
-      if (b2 && !prev.b2) this.callbacks.onInteract?.();
-      if (b3 && !prev.b3) this.callbacks.onAbility?.();
-      if (b5 && !prev.b5) this.callbacks.onAttack?.();
-      if (!b5 && prev.b5) this.callbacks.onAttackRelease?.();
+      if (isPred) {
+        if (r1 || r2) attack = true;
+        if (l2 || l3) sprint = true;
+        if (b0) dive = true;
 
-      this._prevGpButtons.set(gp.index, { b0, b2, b3, b5 });
-      break;
+        const atkNow = r1 || r2;
+        const atkPrev = Boolean(prev.r1 || prev.r2);
+        if (atkNow && !atkPrev) this.callbacks.onAttack?.();
+        if (!atkNow && atkPrev) this.callbacks.onAttackRelease?.();
+        if ((b3 && !prev.b3) || (l1 && !prev.l1)) this.callbacks.onAbility?.();
+        if (b2 && !prev.b2) this.callbacks.onInteract?.();
+      } else {
+        if (r2 || l3) sprint = true;
+        if (l1 || b3) blend = true;
+        if (b1 || l2) tuck = true;
+        if (b0) dive = true;
+
+        const tapNow = b0 || r1 || (isEgg && r2);
+        const tapPrev = Boolean(prev.b0 || prev.r1 || (isEgg && prev.r2));
+        if (tapNow && !tapPrev) {
+          this.state.hatchTap = true;
+          this.callbacks.onHatchTap?.();
+        }
+        if (b2 && !prev.b2) this.callbacks.onInteract?.();
+        if (dUp && !prev.dUp) this.callbacks.onChirp?.(1, false);
+        if (dRight && !prev.dRight) this.callbacks.onChirp?.(2, false);
+        if (dDown && !prev.dDown) this.callbacks.onChirp?.(3, false);
+        if (dLeft && !prev.dLeft) this.callbacks.onChirp?.(4, false);
+      }
+
+      this._prevGpButtons.set(gp.index, { b0, b1, b2, b3, l1, r1, l2, r2, dUp, dDown, dLeft, dRight });
     }
 
     this._inputSeq++;
@@ -500,7 +692,7 @@ export class InputManager {
     this.state.tuck = tuck;
     this.state.dive = dive;
     this.state.attack = attack;
-    this.state.rockSide = this.lastRockSide;
+    this.state.rockSide = gpRockSide || this.lastRockSide;
     this.state.seq = this._inputSeq;
 
     const out = { ...this.state };

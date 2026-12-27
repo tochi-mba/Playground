@@ -124,8 +124,9 @@ describe('server/GameSim.js — biomechanics, combat, AI, anti-ESP & lifecycle',
     assert.equal(t.state, TURTLE_STATE.CARRIED, 'AI Gull strike on exposed upright turtle must trigger Live Carry');
     assert.equal(aiGull.carryingId, t.turtleId);
 
-    // Wriggle free from AI Gull carry via Space taps!
+    // Wriggle free from AI Gull carry via Space taps (advancing time past 85ms anti-macro rate limit)!
     for (let tap = 0; tap < BALANCE.CARRY_STRUGGLE_TAPS; tap++) {
+      sim.matchTime += 0.1;
       sim.handleAction('t1', { type: 'hatch_tap' });
     }
     assert.equal(t.state, TURTLE_STATE.CRAWL);
@@ -147,8 +148,45 @@ describe('server/GameSim.js — biomechanics, combat, AI, anti-ESP & lifecycle',
 
     t.state = TURTLE_STATE.SWIM;
     sim.swarm.state[t.turtleId] = TURTLE_STATE.SWIM;
+    sim.matchTime = 20;
     sim._aiPredatorBite(aiShark, 22);
-    assert.equal(t.dead, true, 'AI Shark biting an exposed surface swimmer must be lethal');
+    assert.equal(t.state, TURTLE_STATE.CARRIED, 'AI Shark bite must trigger fair live-carry struggle instead of 1-frame delete');
+    assert.equal(t.carryByRole, ROLES.SHARK);
+    for (let k = 0; k < 30 && !t.dead; k++) sim._stepAiPredators(0.1);
+    assert.equal(t.dead, true, 'Failing to escape AI Shark carry must complete the lethal kill');
+    sim.stop();
+  });
+
+  it('supports underwater kelp stealth vs Sharks and Dive close-call stamina dodge rewards', () => {
+    const { io, emitted } = createCapturingIo();
+    const room = makeRoom([{ id: 't1', name: 'Shelly', assignedRole: ROLES.TURTLE }]);
+    const sim = new GameSim({ io, room, seed: 551, onMatchEnd: () => {} });
+    sim.matchTime = 20;
+    const t = sim.players.get('t1');
+    t.eggProgress = 1;
+    t.stamina = 40;
+
+    // 1. Inside reef kelp bed -> AI Shark pickAiTarget ignores turtle completely
+    const bed = sim.layout.kelpBeds[0];
+    sim.swarm.state.fill(TURTLE_STATE.EGG);
+    sim.swarm.state[t.turtleId] = TURTLE_STATE.SWIM;
+    sim.swarm.x[t.turtleId] = bed.x;
+    sim.swarm.z[t.turtleId] = bed.z;
+    assert.equal(sim._pickAiTarget(bed.x + 10, bed.z + 10, 260, true), null, 'Kelp bed must hide swimmer from AI Sharks');
+
+    // 2. Diving past a lunging Shark rewards a Close-Call dodge!
+    t.x = 0;
+    t.z = 360;
+    t.state = TURTLE_STATE.DIVE;
+    t.diveOxygen = 4.0;
+    t.input.dive = true;
+    const aiShark = sim.aiPredators.find((p) => p.role === ROLES.SHARK);
+    aiShark.x = 20;
+    aiShark.z = 360;
+    aiShark.state = 'lunge';
+    sim._stepPlayer(t, 1 / 30);
+    assert.ok(t.stamina > 60, 'Shark dive-dodge must award adrenaline stamina');
+    assert.ok(emitted.some((e) => e.event === 'game_event' && e.payload.type === 'close_call' && e.payload.kind === 'shark_dodge'));
     sim.stop();
   });
 
@@ -233,6 +271,7 @@ describe('server/GameSim.js — biomechanics, combat, AI, anti-ESP & lifecycle',
     g.carryTimer = 3.5;
 
     for (let tap = 0; tap < BALANCE.CARRY_STRUGGLE_TAPS; tap++) {
+      sim.matchTime += 0.1;
       sim.handleAction('t1', { type: 'hatch_tap' });
     }
     assert.equal(t.state, TURTLE_STATE.CRAWL, 'Struggling to 100% must break free from Live Carry');

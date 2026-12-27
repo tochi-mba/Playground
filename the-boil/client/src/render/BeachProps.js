@@ -337,33 +337,30 @@ function buildUnderwaterKelp(world) {
     world.kelpShader = shader;
   };
 
-  const tufts = 56;
-  const bladesPerTuft = 12;
-  const total = tufts * bladesPerTuft;
+  const beds = world.layout.kelpBeds || [];
+  const bladesPerBed = 24;
+  const total = Math.max(1, beds.length * bladesPerBed);
   const inst = new THREE.InstancedMesh(frondGeo, kelpMat, total);
   const dummy = new THREE.Object3D();
   const color = new THREE.Color();
   let idx = 0;
 
-  for (let t = 0; t < tufts; t++) {
-    const u1 = (t * 0.6180339887) % 1;
-    const u2 = ((t * 17 + 5) * 0.381966) % 1;
-    const tx = -580 + u1 * 1160;
-    const tz = 250 + u2 * 405;
-    for (let k = 0; k < bladesPerTuft; k++) {
-      const a = (k / bladesPerTuft) * Math.PI * 2 + t * 0.7;
-      const r = Math.sqrt((k + 0.4) / bladesPerTuft) * 9.5;
-      const bx = tx + Math.cos(a) * r;
-      const bz = tz + Math.sin(a) * r;
+  for (let t = 0; t < beds.length; t++) {
+    const bed = beds[t];
+    for (let k = 0; k < bladesPerBed; k++) {
+      const a = (k / bladesPerBed) * Math.PI * 2 + bed.rot + (k % 5) * 0.27;
+      const r = Math.sqrt((k + 0.35) / bladesPerBed) * bed.radius * 0.92;
+      const bx = bed.x + Math.cos(a) * r;
+      const bz = bed.z + Math.sin(a) * r;
       const by = getBeachHeight(bx, bz, world.layout) - 0.5;
       dummy.position.set(bx, by, bz);
       dummy.rotation.set(0.08, a, 0);
-      const hSc = 0.65 + ((k * 13 + t) % 9) * 0.12;
-      dummy.scale.set(0.8 + (k % 3) * 0.25, hSc, 1.0);
+      const hSc = 0.85 + ((k * 13 + t) % 9) * 0.14;
+      dummy.scale.set(0.95 + (k % 3) * 0.28, hSc, 1.0);
       dummy.updateMatrix();
       inst.setMatrixAt(idx, dummy.matrix);
 
-      color.setHSL(0.38 + (k % 5) * 0.022, 0.36, 0.22 + (k % 4) * 0.045);
+      color.setHSL(0.38 + (k % 5) * 0.022, 0.38, 0.24 + (k % 4) * 0.045);
       inst.setColorAt(idx, color);
       idx++;
     }

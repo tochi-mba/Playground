@@ -373,6 +373,11 @@ export class RoomManager {
   returnToLobby(socket) {
     const room = this.getRoomBySocket(socket.id);
     if (!room) return;
+    // Prevent dead/spectating non-hosts from kicking everyone else mid-match!
+    if (room.sim && room.hostId !== socket.id) {
+      socket.emit('returned_to_lobby');
+      return;
+    }
     if (room.hostId === socket.id && room.sim) {
       room.sim.stop();
       room.sim = null;

@@ -185,6 +185,45 @@
   color: var(--ink-sand);
 }
 
+.impact-callout {
+  position: absolute;
+  top: 24%;
+  left: 50%;
+  pointer-events: none;
+  font-family: var(--font-display, 'Space Grotesk', system-ui, sans-serif);
+  font-size: clamp(1.9rem, 4.4vw, 3.2rem);
+  font-weight: 900;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  color: #ffe28a;
+  text-shadow: 4px 4px 0 #07111a, -2px -2px 0 #07111a, 0 0 24px rgba(255, 198, 96, 0.45);
+  transform: translate(-50%, -50%) skewX(-10deg) rotate(-3deg);
+  z-index: 42;
+}
+.impact-callout.pop {
+  animation: impactBurst 0.95s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+.impact-callout.boom {
+  color: #ff9c42;
+  text-shadow: 5px 5px 0 #1f0602, -2px -2px 0 #1f0602, 0 0 32px rgba(255, 110, 32, 0.65);
+}
+.impact-callout.cyan {
+  color: #6df2ff;
+  text-shadow: 4px 4px 0 #041926, -2px -2px 0 #041926, 0 0 28px rgba(80, 225, 255, 0.58);
+}
+.impact-callout.coral {
+  color: #ff6b5a;
+  text-shadow: 4px 4px 0 #1d060a, -2px -2px 0 #1d060a, 0 0 28px rgba(255, 82, 66, 0.58);
+}
+@keyframes impactBurst {
+  0% { opacity: 0; transform: translate(-50%, -50%) skewX(-10deg) rotate(-5deg) scale(0.35); }
+  14% { opacity: 1; transform: translate(-50%, -50%) skewX(-10deg) rotate(-3deg) scale(1.18); }
+  28% { opacity: 1; transform: translate(-50%, -50%) skewX(-10deg) rotate(-2.5deg) scale(1.0); }
+  78% { opacity: 1; transform: translate(-50%, -50%) skewX(-10deg) rotate(-2.5deg) scale(1.02); }
+  100% { opacity: 0; transform: translate(-50%, -62%) skewX(-10deg) rotate(-2deg) scale(1.12); }
+}
+
 .hud-bottom-left {
   position: absolute;
   bottom: max(1rem, env(safe-area-inset-bottom));

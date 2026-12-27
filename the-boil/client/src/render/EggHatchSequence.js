@@ -221,8 +221,13 @@ export class EggHatchSequence {
     this._gVel[k + 2] = (Math.random() - 0.5) * 2.5;
   }
 
-  update(actor, progress, time) {
-    const dt = this._lastTime > 0 ? Math.min(0.08, Math.max(0.001, time - this._lastTime)) : 1 / 60;
+  update(actor, progress, time, frameDt = null) {
+    const dt =
+      Number.isFinite(frameDt) && frameDt > 0
+        ? Math.min(0.08, frameDt)
+        : this._lastTime > 0
+          ? Math.min(0.08, Math.max(0.001, time - this._lastTime))
+          : 1 / 60;
     this._lastTime = time;
 
     const inEgg = Boolean(actor && actor.role === 'turtle' && actor.state === 0 && progress < 1);

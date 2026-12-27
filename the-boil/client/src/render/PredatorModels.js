@@ -72,6 +72,7 @@ export class PredatorModels {
     this.assets = assets;
     this.entities = new Map(); // id -> { mesh, shadowDecal?, role, softMode, smooth state... }
     this.softCrab = false;
+    this.spiderVerse = true;
     this._lastTime = 0;
 
     this._tmpNorm = { x: 0, y: 1, z: 0 };
@@ -228,15 +229,14 @@ export class PredatorModels {
       parts.legsR = [];
       if (model) {
         const clone = model.clone(true);
+        // Translucent wet chitin material (removed wrong reptile turtleNormal map!)
         const chitinMat = new THREE.MeshPhysicalMaterial({
           color: 0xffffff,
           vertexColors: true,
-          normalMap: tex.turtleNormal || null,
-          normalScale: new THREE.Vector2(0.42, 0.42),
-          roughness: 0.44,
+          roughness: 0.38,
           metalness: 0.02,
-          clearcoat: 0.34,
-          clearcoatRoughness: 0.26,
+          clearcoat: 0.42,
+          clearcoatRoughness: 0.22,
         });
         clone.traverse((c) => {
           if (c.isMesh) {
@@ -271,16 +271,15 @@ export class PredatorModels {
       const model = this.assets?.models?.raccoon;
       if (model) {
         const clone = model.clone(true);
+        // Soft furry matte mammal shader (removed wrong tree-bark driftwoodNormal map!)
         const furMat = new THREE.MeshPhysicalMaterial({
           color: 0xffffff,
           vertexColors: true,
-          normalMap: tex.driftwoodNormal || null,
-          normalScale: new THREE.Vector2(0.45, 0.45),
-          roughness: 0.90,
+          roughness: 0.92,
           metalness: 0.0,
-          sheen: 0.32,
-          sheenRoughness: 0.72,
-          sheenColor: new THREE.Color(0xc3b7a3),
+          sheen: 0.48,
+          sheenRoughness: 0.65,
+          sheenColor: new THREE.Color(0xcbc0ad),
         });
         clone.traverse((c) => {
           if (c.isMesh) {
@@ -376,6 +375,10 @@ export class PredatorModels {
         this.entities.set(id, rebuilt);
       }
     }
+  }
+
+  setSpiderVerse(enabled) {
+    this.spiderVerse = Boolean(enabled);
   }
 
   updateAimRing(actor, yaw, time, layout) {
@@ -496,6 +499,13 @@ export class PredatorModels {
 
       mesh.position.copy(entry.smoothPos);
 
+      // Expressive Spider-Verse squash-and-stretch impulse on lunges/snaps!
+      const lungePulse = item.lunge || item.snap || item.state === 'lunge' ? 0.16 : 0;
+      entry.squash = (entry.squash || 0) + (lungePulse - (entry.squash || 0)) * Math.min(1, dt * 12);
+      const pStretch = 1.0 + entry.squash;
+      const pSq = 1.0 / Math.sqrt(Math.max(0.6, pStretch));
+      mesh.scale.set(pSq, pSq, pStretch);
+
       // Show frantic wriggling hatchling in beak/claws/jaws whenever carrying!
       if (parts.carryMesh) {
         parts.carryMesh.visible = Boolean(item.carrying);
@@ -609,15 +619,18 @@ export class PredatorModels {
           parts.burrowMound.visible = Boolean(item.burrowed);
         }
 
-        // Authentic lateral metachronal 8-leg sideways scuttling wave!
+        // Authentic lateral metachronal 8-leg sideways scuttling wave (stepped on-twos when Spider-Verse is ON!)
+        const crabPh = this.spiderVerse
+          ? entry.gaitPhase * 0.45 + (Math.floor(entry.gaitPhase * 3.5) / 3.5) * 0.55
+          : entry.gaitPhase;
         const amp = activeMove * 0.42;
         parts.legsL?.forEach((leg, i) => {
-          const ph = entry.gaitPhase + i * 1.45;
+          const ph = crabPh + i * 1.45;
           leg.rotation.y = Math.sin(ph) * amp * 0.42;
           leg.rotation.z = -Math.max(0, Math.cos(ph)) * amp * 0.96;
         });
         parts.legsR?.forEach((leg, i) => {
-          const ph = entry.gaitPhase + i * 1.45 + Math.PI;
+          const ph = crabPh + i * 1.45 + Math.PI;
           leg.rotation.y = Math.sin(ph) * amp * 0.42;
           leg.rotation.z = Math.max(0, Math.cos(ph)) * amp * 0.96;
         });

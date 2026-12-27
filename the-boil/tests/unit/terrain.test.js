@@ -9,6 +9,7 @@ import {
   getWaveState,
   getSurfaceType,
   isInsideSeaweed,
+  isInsideKelpBed,
   isInsideSeaOats,
   isInsideFootprint,
   resolveObstacleCollision,
@@ -98,6 +99,11 @@ describe('shared/terrain.js — deterministic world, waves & collision invariant
 
     const oat = layout.seaOats[0];
     assert.equal(isInsideSeaOats(oat.x, oat.z, layout), true);
+
+    assert.ok(layout.kelpBeds.length >= 10, 'Ocean should seed deterministic underwater kelp sanctuaries');
+    const kb = layout.kelpBeds[0];
+    assert.equal(isInsideKelpBed(kb.x, kb.z, layout), true);
+    assert.equal(isInsideKelpBed(0, 100, layout), false);
 
     const fp = layout.footprints[0];
     assert.equal(isInsideFootprint(fp.x, fp.z, layout), true);

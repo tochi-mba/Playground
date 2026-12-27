@@ -124,6 +124,7 @@ class BoilApp {
         this.myActor?.state === TURTLE_STATE.EGG,
       shouldLockPointer: () =>
         this.screen === 'playing' && !this.myActor?.isSpectating && !this.lobby.anyModalOpen(),
+      isPredator: () => this.myRole !== ROLES.TURTLE,
       getPitchLimits: () => (this.myRole === ROLES.SEAGULL ? [-0.55, 1.05] : [-0.85, 0.85]),
       onHatchTap: () => this._onHatchTap(),
       onInteract: () => this._onInteract(),
@@ -138,7 +139,18 @@ class BoilApp {
         $('debug-hud').classList.toggle('hidden', !this.debugOpen);
       },
       onGamepadChange: (type) => {
-        if (type !== 'none') this.hud.showCaption(`[Controller Connected: ${type.toUpperCase()}]`);
+        this.hud?.updateControlsLegend?.();
+        const badge = $('menu-controller-status');
+        if (badge) {
+          badge.classList.toggle('hidden', type === 'none');
+          if (type !== 'none') {
+            const label = type === 'playstation' ? 'PlayStation' : type === 'switch' ? 'Switch' : 'Xbox/DS4W';
+            badge.textContent = `Controller Ready (${label})`;
+          }
+        }
+        if (this.screen === 'playing' && type !== 'none') {
+          this.hud.showCaption(`[Controller Connected: ${type.toUpperCase()}]`);
+        }
       },
     });
 
@@ -169,6 +181,7 @@ class BoilApp {
   _resetMenuPreview() {
     this.sceneMgr.setBiome(this.menuBiome);
     this.vfx.setBiome(this.menuBiome);
+    this.swarmRenderer.setBiome(this.menuBiome);
     this.layout = generateBeachLayout(1337, this.menuBiome);
     this.beach.build(this.layout, this.menuBiome);
     this.swarm.init(420, 1337, this.layout);
@@ -218,6 +231,7 @@ class BoilApp {
 
       this.sceneMgr.setBiome(snap.biome);
       this.vfx.setBiome(snap.biome);
+      this.swarmRenderer.setBiome(snap.biome);
       this.beach.build(this.layout, snap.biome);
       this.predatorModels.setSoftCrab(Boolean(snap.settings?.softCrab || $('opt-soft-crab').checked));
 
@@ -495,16 +509,7 @@ class BoilApp {
 
   _onAttackRelease() {
     if (this.screen !== 'playing' || !this.myActor) return;
-    if (this.myActor.role === ROLES.SEAGULL && this._stoopPending) {
-      const a = this._renderActor || this.myActor;
-      const surfY = Math.max(
-        getBeachHeight(a.x, a.z, this.layout),
-        getWaterHeight(a.x, a.z, this.renderTime, this.layout)
-      );
-      if (a.y <= surfY + 56) {
-        this._emitGrabAttempt();
-      }
-    }
+    // Server autoSkim handles hold-LMB low-skim snatches cleanly without client whiff-lock races!
     this._stoopPending = false;
   }
 
@@ -610,6 +615,9 @@ class BoilApp {
       if (this._activeArtillery[i].timer <= 0) this._activeArtillery.splice(i, 1);
     }
 
+    if (this.screen !== 'playing') {
+      this.input.pollGamepadPresence();
+    }
     if (this.screen === 'menu') {
       this.swarm.step(dt, sec, this.layout, { resolveObstacles: false });
       this.beach.update(sec, dt, -540, [false, false, false], null);
@@ -623,8 +631,20 @@ class BoilApp {
       this.swarmRenderer.updateLobbyEggs(sec);
       this.sceneMgr.updateLobbyCamera(sec, this.layout.nests[1], this.layout, dt);
       this.sound.update(sec, dt, { zone: 'nest', distToShore: 550 });
+    } else if (this.screen === 'end') {
+      // Smoothly exit underwater muffled audio/wind & orbit moonlit beach behind Documentary Awards!
+      this.beach.update(sec, dt, -540, [true, true, true], null);
+      this.sceneMgr.updateMenuCamera(sec * 0.7, this.layout, dt);
+      this.vfx.update(dt);
+      this.sound.update(sec, dt, { zone: 'dry_sand', distToShore: 280 });
     } else if (this.screen === 'playing' && this.myActor) {
-      this.renderTime += dt;
+      // Brief Spider-Verse hit-stop time dilation (0.15x) for tactile impact punches without pausing netcode!
+      let effDt = dt;
+      if (this.sceneMgr.hitStopTimer > 0) {
+        this.sceneMgr.hitStopTimer = Math.max(0, this.sceneMgr.hitStopTimer - dt);
+        effDt = dt * 0.15;
+      }
+      this.renderTime += effDt;
       const tNow = this.renderTime;
 
       // Flight and swimming need continuous turning even with the right thumb on attack.
@@ -667,7 +687,7 @@ class BoilApp {
       }
       this.swarmRenderer.syncFromSwarm(this.swarm, tNow, this.layout, this.myTurtleId);
       this.swarmRenderer.updateHeroTurtle(visActor, tNow, this.layout);
-      this.eggSeq.update(visActor, visActor.eggProgress || 0, tNow);
+      this.eggSeq.update(visActor, visActor.eggProgress || 0, tNow, dt);
 
       // Substitute predicted local predator pose for zero-lag 60-144 FPS predator rendering!
       const allPreds = [];
@@ -786,7 +806,13 @@ class BoilApp {
       }
       if (speed > 26 && this._kickTimer > 0.16) {
         this._kickTimer = 0;
-        this.vfx.spawnSandPuff(visActor.x, visActor.y + 0.8, visActor.z, 0xd8c3a2, visActor.role === ROLES.CRAB ? 5 : 7);
+        const sandHex =
+          this.sceneMgr.biome.id === 'costa_rica_dawn'
+            ? 0x3b342f
+            : this.sceneMgr.biome.id === 'galapagos_dusk'
+              ? 0x7e6a58
+              : 0xd8c3a2;
+        this.vfx.spawnSandPuff(visActor.x, visActor.y + 0.8, visActor.z, sandHex, visActor.role === ROLES.CRAB ? 5 : 7);
       }
     } else if (visActor.role === ROLES.SHARK && speed > 6) {
       if (this._kickTimer > (visActor.lunge ? 0.06 : 0.11)) {
@@ -798,6 +824,23 @@ class BoilApp {
           this.vfx.spawnSharkWake(visActor.x, wy, visActor.z, visActor.yaw, speed, Boolean(visActor.lunge));
         }
       }
+    }
+
+    // Render bright readable JAWS surface V-wakes for ALL nearby prowling Sharks (AI & human) so turtles can spot them!
+    this._sharkWakeTimer = (this._sharkWakeTimer || 0) + dt;
+    if (this._sharkWakeTimer > 0.12) {
+      this._sharkWakeTimer = 0;
+      const checkSharkWake = (p) => {
+        if (!p || p.role !== ROLES.SHARK || p.submerged || p.id === this.myId) return;
+        const d = Math.hypot(p.x - visActor.x, p.z - visActor.z);
+        if (d > 480) return;
+        const spd = Math.hypot(p.vx || 0, p.vz || 0);
+        if (spd < 8) return;
+        const wy = getWaterHeight(p.x, p.z, tNow, this.layout);
+        this.vfx.spawnSharkWake(p.x, wy, p.z, p.yaw || 0, spd, Boolean(p.lunge || p.state === 'lunge' || p.state === 'telegraph'));
+      };
+      for (const p of this.remotePredators) checkSharkWake(p);
+      for (const ai of this.aiPreds) checkSharkWake(ai);
     }
 
     if (this._swarmTrackTimer > 0.16) {
@@ -841,8 +884,11 @@ class BoilApp {
     this.voice.updateSpatial({ ...visActor, yaw: this.input.yaw }, remoteMap, true);
 
     if (this.debugOpen) {
+      const padLabel =
+        this.input.gamepadType +
+        (this.input._activeGamepadIndex !== null ? `#${this.input._activeGamepadIndex}` : '');
       $('debug-hud').textContent =
-        `FPS: ${this.fps} | Ping: ${this.pingMs} ms | Role: ${this.myRole}\n` +
+        `FPS: ${this.fps} | Ping: ${this.pingMs} ms | Role: ${this.myRole} | Pad: ${padLabel}\n` +
         `Pos: (${visActor.x.toFixed(1)}, ${visActor.y.toFixed(1)}, ${visActor.z.toFixed(1)}) Vel: ${speed.toFixed(1)}\n` +
         `Zone: ${zone} | SwashZ: ${wave.swashZ.toFixed(0)} | SunZ: ${this.sunlineZ}\n` +
         `Swarm: ${this.swarm.count} instanced | Mic SNR: ${this.voice.lastSnrDb.toFixed(1)} dB`;

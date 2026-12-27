@@ -1,6 +1,6 @@
 import { Vector3 } from 'three';
 import { ACTS, BALANCE, ROLES, TURTLE_STATE, WORLD } from '@shared/constants.js';
-import { getBeachHeight, getWaterHeight } from '@shared/terrain.js';
+import { getBeachHeight, getWaterHeight, isInsideKelpBed } from '@shared/terrain.js';
 import { escapeHtml } from './LobbyController.js';
 
 const $ = (id) => document.getElementById(id);
@@ -45,6 +45,7 @@ export class HudController {
     this.legendVisible = true;
     this.hudAliveText = '';
     this._captionTimer = 0;
+    this._calloutTimer = 0;
     this._bannerTimer = 0;
     this._radarEntries = [];
     this._radarPool = [];
@@ -200,6 +201,17 @@ export class HudController {
     this._captionTimer = 2.6;
   }
 
+  showImpactCallout(text, variant = 'gold', dur = 1.05) {
+    if (!this.app.sceneMgr?.spiderVerse) return;
+    const el = $('impact-callout');
+    if (!el) return;
+    el.textContent = text;
+    el.className = `impact-callout ${variant}`;
+    void el.offsetWidth;
+    el.classList.add('pop');
+    this._calloutTimer = dur;
+  }
+
   pushRadarPing(tx, tz, color) {
     if (!this.app.myActor || !this.showSoundRadar) return;
     this._radarEntries.push({ tx, tz, color, life: 1.75, maxLife: 1.75 });
@@ -213,6 +225,22 @@ export class HudController {
   updateControlsLegend() {
     const app = this.app;
     const el = $('hud-controls-legend');
+    const gp = app.input.gamepadType;
+    if (gp && gp !== 'none' && !app.input.isTouchDevice) {
+      const ps = gp === 'playstation';
+      const jump = ps ? '✕' : 'A';
+      const back = ps ? '○' : 'B';
+      const intB = ps ? '□' : 'X';
+      const abB = ps ? '△/L1' : 'Y/LB';
+      const spr = ps ? 'R2' : 'RT';
+      const camo = ps ? 'L1' : 'LB';
+      if (app.myRole === ROLES.TURTLE) {
+        el.textContent = `L-Stick Move · R-Stick Look · ${spr} Sprint · ${jump} Dive/Hatch · ${back} Tuck · ${camo} Camo · ${intB} Flip · D-Pad Chirp`;
+      } else {
+        el.textContent = `L-Stick Move · R-Stick Aim · ${spr} Attack/Dive · ${jump} Climb/Dive · ${abB} Ability · ${intB} Interact`;
+      }
+      return;
+    }
     const tp = app.input.trackpadMode;
     const abKey = tp ? 'F' : 'Q/RMB';
     const intKey = tp ? 'R' : 'E';
@@ -239,6 +267,10 @@ export class HudController {
     if (this._captionTimer > 0) {
       this._captionTimer -= dt;
       if (this._captionTimer <= 0) $('captions-box').classList.add('hidden');
+    }
+    if (this._calloutTimer > 0) {
+      this._calloutTimer -= dt;
+      if (this._calloutTimer <= 0) $('impact-callout')?.classList.add('hidden');
     }
   }
 
@@ -300,7 +332,20 @@ export class HudController {
     // Egg Hatch prompt
     const inEgg = a.role === ROLES.TURTLE && a.state === TURTLE_STATE.EGG;
     $('egg-prompt').classList.toggle('hidden', !inEgg);
-    if (inEgg) $('egg-bar-fill').style.width = `${Math.round((a.eggProgress || 0) * 100)}%`;
+    if (inEgg) {
+      $('egg-bar-fill').style.width = `${Math.round((a.eggProgress || 0) * 100)}%`;
+      const keyHint = document.querySelector('#egg-prompt .key-hatch');
+      if (keyHint) {
+        const gp = app.input.gamepadType;
+        if (gp === 'playstation') {
+          keyHint.innerHTML = 'Mash <kbd>✕</kbd> / <kbd>R2</kbd>, wiggle Left Stick, or press <kbd>Space</kbd> to hatch.';
+        } else if (gp && gp !== 'none') {
+          keyHint.innerHTML = 'Mash <kbd>A</kbd> / <kbd>RT</kbd>, wiggle Left Stick, or press <kbd>Space</kbd> to hatch.';
+        } else {
+          keyHint.innerHTML = 'Mash <kbd>Space</kbd>, wiggle, tap screen, or chirp into mic to hatch with your friends.';
+        }
+      }
+    }
 
     if (a.role === ROLES.TURTLE) {
       $('stamina-label').textContent = a.drafting ? 'PACK · −30% COST' : 'STAMINA';
@@ -451,7 +496,9 @@ export class HudController {
         this.showCaption('[ERUPTED FROM THE NEST HOLE! WATCH FOR MINES & GULLS!]');
       }
     } else if (a.role === ROLES.TURTLE && a.z > 165 && !a.dead && !a.survived) {
-      prompt = 'SWIM TO THE SARGASSUM KELP RAFT · HOLD [SPACE] TO DIVE UNDER BREAKERS';
+      prompt = isInsideKelpBed(a.x, a.z, app.layout)
+        ? 'SHELTERED IN REEF KELP · HIDDEN FROM SHARKS · DIVE [SPACE] TO SCOUT'
+        : 'SWIM TO SARGASSUM · WATCH SHARK FIN WAKES · [SPACE] DIVE & USE KELP COVER';
     } else if (a.role === ROLES.TURTLE && !a.dead) {
       const nearCarried = app.friends.some(
         (f) => f.state === TURTLE_STATE.CARRIED && Math.hypot(f.x - a.x, f.z - a.z) < 42
@@ -484,6 +531,14 @@ export class HudController {
           ? 'Tap ' + action + ' to become a reef shark'
           : prompt.replace('[E]', action + ' ·');
       }
+    } else if (app.input.gamepadType && app.input.gamepadType !== 'none' && prompt) {
+      const ps = app.input.gamepadType === 'playstation';
+      prompt = prompt
+        .replace(/\[SPACE\]/g, ps ? '[✕]' : '[A]')
+        .replace(/\[E\]/g, ps ? '[□]' : '[X]')
+        .replace(/\[LMB\]/g, ps ? '[R2]' : '[RT]')
+        .replace(/\[W\] \+ \[SHIFT\]/g, ps ? '[L-Stick] + [R2]' : '[L-Stick] + [RT]')
+        .replace(/\[A\/D\]/g, '[L-Stick]');
     }
     ctxEl.textContent = prompt;
     ctxEl.classList.toggle('hidden', !prompt);

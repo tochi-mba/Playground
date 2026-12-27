@@ -113,8 +113,11 @@ function buildFallbackHatchlingGeometry() {
 
 function patchSwarmTurtleShader(shader, isDepth = false) {
   shader.uniforms.uTime = { value: 0 };
+  shader.uniforms.uSpiderVerse = { value: 1.0 };
+  shader.uniforms.uRimColor = { value: new THREE.Color(0x68d8ff) };
   const commonDecls = /* glsl */ `
       #include <common>
+      uniform float uSpiderVerse;
       attribute vec4 aAnim;   // x=phase, y=state, z=wetness, w=tint
       attribute vec2 uv1;     // x=regionId/6.0 (0=shell,1=head,2=FL,3=FR,4=RL,5=RR), y=jointDist(0..1)
       ${isDepth ? '' : 'varying float vWetness;\n      varying float vTint;\n      varying float vRegion;'}
@@ -127,7 +130,9 @@ function patchSwarmTurtleShader(shader, isDepth = false) {
       `;
 
   const stateSetup = /* glsl */ `
-      float tPh = aAnim.x;
+      // Spider-Verse "on twos" expressive limb cadence while world translation stays smooth 60-144 FPS!
+      float tPhRaw = aAnim.x;
+      float tPh = uSpiderVerse > 0.5 ? mix(tPhRaw, floor(tPhRaw * 3.2) / 3.2, 0.65) : tPhRaw;
       float tSt = aAnim.y;
       float tReg = floor(uv1.x * 6.0 + 0.5);
       float tDist = uv1.y;
@@ -253,6 +258,8 @@ function patchSwarmTurtleShader(shader, isDepth = false) {
         '#include <common>',
         /* glsl */ `
         #include <common>
+        uniform float uSpiderVerse;
+        uniform vec3 uRimColor;
         varying float vWetness;
         varying float vTint;
         varying float vRegion;
@@ -286,8 +293,15 @@ function patchSwarmTurtleShader(shader, isDepth = false) {
           material.clearcoat = mix(0.08, 0.48, vWetness);
           material.clearcoatRoughness = mix(0.48, 0.18, vWetness);
         #endif
-        float shellRim = pow(1.0 - max(dot(normalize(normal), normalize(vViewPosition)), 0.0), 3.4);
-        totalEmissiveRadiance += vec3(0.14, 0.20, 0.24) * shellRim * (0.35 + 0.65 * vWetness);
+        float rimDot = 1.0 - max(dot(normalize(normal), normalize(vViewPosition)), 0.0);
+        float shellRim = pow(rimDot, 3.2);
+        vec3 baseRim = mix(vec3(0.14, 0.20, 0.24), uRimColor * 0.42, step(0.5, uSpiderVerse));
+        totalEmissiveRadiance += baseRim * shellRim * (0.35 + 0.65 * vWetness);
+        // Subtle crisp graphic ink-contour silhouette edge when Spider-Verse style is active!
+        if (uSpiderVerse > 0.5) {
+          float ink = smoothstep(0.76, 0.95, rimDot);
+          diffuseColor.rgb *= (1.0 - ink * 0.34);
+        }
         `
       );
   }
@@ -317,6 +331,10 @@ export class TurtleSwarmRenderer {
     this._heroPos = new THREE.Vector3();
     this._heroYaw = 0;
     this._heroInit = false;
+    this.spiderVerse = true;
+    this._rimColorHex = 0x68d8ff;
+    this._heroSquash = 0;
+    this._heroSquashVel = 0;
 
     this.animAttr = new THREE.InstancedBufferAttribute(new Float32Array(maxCount * 4), 4);
     this._normCache = new Float32Array(maxCount * 3);
@@ -353,6 +371,28 @@ export class TurtleSwarmRenderer {
     this.assets = assets;
     this._buildInstancedSwarm();
     this._buildHeroMesh();
+  }
+
+  setSpiderVerse(enabled) {
+    this.spiderVerse = Boolean(enabled);
+    if (this.shaderRef?.uniforms?.uSpiderVerse) {
+      this.shaderRef.uniforms.uSpiderVerse.value = this.spiderVerse ? 1.0 : 0.0;
+    }
+    if (this.depthShaderRef?.uniforms?.uSpiderVerse) {
+      this.depthShaderRef.uniforms.uSpiderVerse.value = this.spiderVerse ? 1.0 : 0.0;
+    }
+  }
+
+  setBiome(biomeId) {
+    this._rimColorHex =
+      biomeId === 'costa_rica_dawn' ? 0xffbe66 : biomeId === 'galapagos_dusk' ? 0xff7a9e : 0x68d8ff;
+    if (this.shaderRef?.uniforms?.uRimColor) {
+      this.shaderRef.uniforms.uRimColor.value.setHex(this._rimColorHex);
+    }
+  }
+
+  triggerHeroBounce(amount = 0.35) {
+    this._heroSquashVel += amount * 9.0;
   }
 
   _extractSwarmGeometry() {
@@ -398,12 +438,15 @@ export class TurtleSwarmRenderer {
 
     this.mat.onBeforeCompile = (shader) => {
       patchSwarmTurtleShader(shader, false);
+      shader.uniforms.uSpiderVerse.value = this.spiderVerse ? 1.0 : 0.0;
+      shader.uniforms.uRimColor.value.setHex(this._rimColorHex);
       this.shaderRef = shader;
     };
 
     const depthMat = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking });
     depthMat.onBeforeCompile = (shader) => {
       patchSwarmTurtleShader(shader, true);
+      shader.uniforms.uSpiderVerse.value = this.spiderVerse ? 1.0 : 0.0;
       this.depthShaderRef = shader;
     };
 
@@ -679,7 +722,14 @@ export class TurtleSwarmRenderer {
    * vs synchronized bird-flight underwater swimming, smooth Tuck/Flip blends, and terrain-normal alignment!
    */
   updateHeroTurtle(actor, time, layout = null) {
-    const show = actor && actor.role === 'turtle' && !actor.dead && !actor.survived && actor.state !== TURTLE_STATE.EGG;
+    // Hide hero mesh while CARRIED so we NEVER double-render on top of the predator's beak/claws/jaws carryMesh!
+    const show =
+      actor &&
+      actor.role === 'turtle' &&
+      !actor.dead &&
+      !actor.survived &&
+      actor.state !== TURTLE_STATE.EGG &&
+      actor.state !== TURTLE_STATE.CARRIED;
     this.heroGroup.visible = show;
     if (!show) {
       this._heroInit = false;
@@ -794,17 +844,27 @@ export class TurtleSwarmRenderer {
     );
     this.heroGroup.quaternion.copy(this._qSlope).multiply(this._qYaw).multiply(this._qLocal);
 
+    // Expressive Spider-Verse squash-and-stretch spring bounce on egg pops, dives & rescues!
+    const kSpring = 180;
+    const damp = 13;
+    this._heroSquashVel += (-kSpring * this._heroSquash - damp * this._heroSquashVel) * dt;
+    this._heroSquash = Math.max(-0.28, Math.min(0.32, this._heroSquash + this._heroSquashVel * dt));
+    const sy = 1.0 + this._heroSquash;
+    const sxz = 1.0 / Math.sqrt(Math.max(0.5, sy));
+    this.heroGroup.scale.set(sxz, sy, sxz);
+
     // Articulate Blender sub-parts around their exact anatomical joint pivots!
     const { head, flipL, flipR, rearL, rearR, tail } = this.heroGroup.userData;
     const tuck = this._heroTuckBlend;
     const swim = this._heroSwimBlend;
     const dive = this._heroDiveBlend;
+    const animPh = this.spiderVerse ? ph * 0.45 + (Math.floor(ph * 3.2) / 3.2) * 0.55 : ph;
 
     if (flipL && flipR) {
       // Land: alternating diagonal reach-plant-pull;
       // Underwater: sweeping synchronous figure-8 sea-turtle bird-flight with hydrofoil twist!
-      const phL = ph + (1 - swim) * Math.PI;
-      const phR = ph;
+      const phL = animPh + (1 - swim) * Math.PI;
+      const phR = animPh;
       const landL = Math.sin(phL) + 0.28 * Math.sin(2 * phL - 0.6);
       const landR = Math.sin(phR) + 0.28 * Math.sin(2 * phR - 0.6);
 

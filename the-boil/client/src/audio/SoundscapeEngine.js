@@ -46,8 +46,8 @@ export class SoundscapeEngine {
     if (d >= maxDist) return { gain: 0, pan: 0 };
     const t = 1 - d / maxDist;
     const gain = t * t * (3 - 2 * t);
-    const rx = Math.cos(this._listener.yaw);
-    const rz = -Math.sin(this._listener.yaw);
+    const rx = -Math.cos(this._listener.yaw);
+    const rz = Math.sin(this._listener.yaw);
     const rightDot = d > 0.01 ? (dx * rx + dz * rz) / d : 0;
     return { gain, pan: Math.max(-0.92, Math.min(0.92, rightDot)) };
   }
@@ -555,9 +555,24 @@ export class SoundscapeEngine {
       this._playNoiseBurst(0.32, 950, 0.095 * sp.gain, { q: 1.1, pan: sp.pan });
       this._playTone(1620, 0.18, 'triangle', 0.055 * sp.gain, 1280, { pan: sp.pan });
     } else if (role === 'shark') {
-      // Ominous rising sub-bass Jaws-style surf swell!
-      this._playTone(64, 0.36, 'sine', 0.18 * sp.gain, 118, { pan: sp.pan });
-      this._playNoiseBurst(0.34, 480, 0.11 * sp.gain, { q: 0.9, pan: sp.pan });
+      // Spine-tingling directional 2-pulse JAWS sub-bass warning (E1 -> F1) audible even underwater!
+      this._playTone(41.2, 0.34, 'sawtooth', 0.16 * sp.gain, 43.65, {
+        formantFreq: 110,
+        formantQ: 1.4,
+        pan: sp.pan,
+        bypassEnv: true,
+      });
+      this._playTone(82.4, 0.30, 'sine', 0.20 * sp.gain, 87.3, { pan: sp.pan, bypassEnv: true });
+      setTimeout(() => {
+        this._playTone(43.65, 0.38, 'sawtooth', 0.19 * sp.gain, 41.2, {
+          formantFreq: 130,
+          formantQ: 1.5,
+          pan: sp.pan,
+          bypassEnv: true,
+        });
+        this._playTone(87.3, 0.34, 'sine', 0.22 * sp.gain, 82.4, { pan: sp.pan, bypassEnv: true });
+      }, 310);
+      this._playNoiseBurst(0.42, 480, 0.12 * sp.gain, { q: 0.9, pan: sp.pan });
     } else {
       this._playNoiseBurst(0.22, 340, 0.11 * sp.gain, { q: 1.4, pan: sp.pan });
       this._playTone(110, 0.18, 'sine', 0.08 * sp.gain, 74, { pan: sp.pan });

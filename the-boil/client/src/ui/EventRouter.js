@@ -84,6 +84,10 @@ export function handleGameEvent(app, ev) {
         app.sceneMgr.addShake(shake);
         app.input.rumble(240, Math.min(1, shake * 0.28), Math.min(1, shake * 0.36));
       }
+      if (d < 220) {
+        app.sceneMgr.triggerImpact(1.0, 0.045, 0xff7a28);
+        app.hud.showImpactCallout('BOOOOM!', 'boom', 1.05);
+      }
       if (d < 120) {
         app.hud.showCaption(isArt ? '[OFFSHORE SHELL DETONATED NEARBY!]' : '[BEACH MINE DETONATED!]');
       }
@@ -125,13 +129,20 @@ export function handleGameEvent(app, ev) {
   } else if (ev.type === 'close_call') {
     app.sound.playCloseCall();
     app.sceneMgr.addShake(0.65);
+    app.sceneMgr.triggerImpact(0.7, 0.03, ev.kind === 'tuck_deflect' ? 0xffe08a : 0x62f2ff);
+    app.swarmRenderer.triggerHeroBounce(0.28);
     const msg =
-      ev.kind === 'wave_duck'
-        ? '[WAVE DUCKED! +Stamina]'
-        : ev.kind === 'tuck_deflect'
-          ? '[GULL DEFLECTED BY SHELL TUCK!]'
-          : '[CLOSE CALL! +Adrenaline Stamina]';
+      ev.kind === 'shark_dodge'
+        ? '[SHARK DODGED! +Adrenaline Stamina]'
+        : ev.kind === 'wave_duck'
+          ? '[WAVE DUCKED! +Stamina]'
+          : ev.kind === 'tuck_deflect'
+            ? '[GULL DEFLECTED BY SHELL TUCK!]'
+            : '[CLOSE CALL! +Adrenaline Stamina]';
     app.hud.showCaption(msg);
+    if (ev.kind === 'shark_dodge') app.hud.showImpactCallout('SHARK DODGED!', 'cyan', 1.1);
+    else if (ev.kind === 'wave_duck') app.hud.showImpactCallout('WAVE DUCKED!', 'cyan', 0.95);
+    else if (ev.kind === 'tuck_deflect') app.hud.showImpactCallout('DEFLECTED!', 'gold', 0.95);
   } else if (ev.type === 'wave_tumble') {
     app.sound.playSplash(ev.x, ev.z);
     app.sceneMgr.addShake(1.6);
@@ -144,17 +155,25 @@ export function handleGameEvent(app, ev) {
     else app.sound.playGrabSnap(ev.x, ev.z);
     if (ev.victimId === app.myId) {
       app.sceneMgr.addShake(1.25);
+      app.sceneMgr.triggerImpact(0.55, 0.025, 0xff5442);
       app.input.rumble(130, 0.45, 0.7);
       app.hud.showCaption('[GRIP CLAMPED! STRUGGLE HARDER!]');
+      app.hud.showImpactCallout('CLAMPED!', 'coral', 0.75);
     } else if (ev.predatorId === app.myId) {
       app.sceneMgr.addShake(0.45);
+      app.sceneMgr.triggerImpact(0.45, 0.02, 0xff5442);
       app.input.rumble(80, 0.25, 0.45);
+      app.hud.showImpactCallout('CLAMPED!', 'coral', 0.7);
     }
   } else if (ev.type === 'carry_escaped') {
     app.sound.playFlipSuccess();
     app.vfx.spawnSandPuff(ev.x, getBeachHeight(ev.x, ev.z, app.layout) + 2, ev.z, 0xe8d9be, 20);
-    if (ev.victimId === app.myId) app.hud.showCaption('[WRIGGLED FREE! RUN!]');
-    else if (ev.predatorId === app.myId) {
+    if (ev.victimId === app.myId) {
+      app.sceneMgr.triggerImpact(0.95, 0.045, 0x62f2ff);
+      app.swarmRenderer.triggerHeroBounce(0.45);
+      app.hud.showCaption('[WRIGGLED FREE! RUN!]');
+      app.hud.showImpactCallout('BROKE FREE!', 'cyan', 1.15);
+    } else if (ev.predatorId === app.myId) {
       app.sceneMgr.addShake(0.8);
       app.input.rumble(140, 0.35, 0.5);
       app.hud.showCaption('[PREY WRIGGLED FREE! CLAMP OR USE COUNTERPLAY NEXT TIME!]');
@@ -182,11 +201,15 @@ export function handleGameEvent(app, ev) {
     }
     if (ev.victimId === app.myId) {
       app.sceneMgr.addShake(2.4);
+      app.sceneMgr.triggerImpact(0.85, 0.04, 0xff5442);
       app.input.rumble(260, 0.7, 0.9);
       app.hud.showCaption(`[Grabbed by ${ev.predatorRole}! Mash SPACE to wriggle free!]`);
+      app.hud.showImpactCallout('GRABBED!', 'coral', 1.0);
     } else if (ev.actorId === app.myId || ev.predatorId === app.myId) {
       app.sceneMgr.addShake(0.75);
+      app.sceneMgr.triggerImpact(0.75, 0.035, 0xff5442);
       app.input.rumble(120, 0.35, 0.55);
+      app.hud.showImpactCallout('SNATCHED!', 'coral', 0.9);
       if (ev.penaltyType === 'stuffed') app.hud.showCaption('[STUFFED! Digesting AI bots — slowed down!]');
     }
   } else if (ev.type === 'grab_miss') {
@@ -247,11 +270,16 @@ export function handleGameEvent(app, ev) {
     app.hud.showCaption('[Rescued an upside-down hatchling!]');
   } else if (ev.type === 'hatched' && ev.actorId === app.myId) {
     app.input.rumble(140, 0.5, 0.7);
+    app.sceneMgr.triggerImpact(0.85, 0.04, 0xffe08a);
+    app.swarmRenderer.triggerHeroBounce(0.42);
     app.vfx.spawnSandPuff(ev.x, (app.myActor?.y || 30) + 2, ev.z, 0xe8d9be, 26);
+    app.hud.showImpactCallout('HATCHED!', 'gold', 1.1);
     app._insideNestPit = true;
   } else if (ev.type === 'human_escaped' && ev.actorId === app.myId) {
     app.sound.playVictory();
+    app.sceneMgr.triggerImpact(0.9, 0.04, 0x62f2ff);
     app.hud.showCaption('[YOU REACHED THE SARGASSUM RAFT!]');
+    app.hud.showImpactCallout('SAFE IN THE DEEP!', 'cyan', 2.0);
   } else if (ev.type === 'ai_knocked_flip' && ev.victimId === app.myId) {
     app.sceneMgr.addShake(1.8);
     app.input.rumble(200, 0.5, 0.8);

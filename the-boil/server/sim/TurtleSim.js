@@ -129,7 +129,9 @@ export function stepTurtlePlayer(sim, a, dt) {
   for (const ai of sim.aiPredators) {
     const d = Math.hypot(ai.x - a.x, ai.z - a.z);
     if (d < 68) a.stats.closeCalls += dt;
-    if (d < 34 && (ai.state === 'dive' || ai.state === 'lunge')) nearThreat = true;
+    if (d < 34 && (ai.state === 'dive' || ai.state === 'lunge') && !(ai.role === ROLES.SHARK && a.state === TURTLE_STATE.DIVE)) {
+      nearThreat = true;
+    }
   }
   if (nearThreat && sim.matchTime - a.lastCloseCallSec > 5.0) {
     a.lastCloseCallSec = sim.matchTime;
@@ -329,6 +331,31 @@ export function stepTurtlePlayer(sim, a, dt) {
           sim.io.to(a.id).emit('game_event', { type: 'wave_tumble', x: a.x, z: a.z });
         }
       }
+    }
+  }
+
+  // Reward clutch dive-dodges beneath lunging/telegraphing Sharks!
+  if (inSurf && a.state === TURTLE_STATE.DIVE && !isAutopilot && sim.matchTime - a.lastCloseCallSec > 4.0) {
+    let dodgedShark = false;
+    for (const ai of sim.aiPredators) {
+      if (ai.role === ROLES.SHARK && (ai.state === 'lunge' || ai.state === 'telegraph') && Math.hypot(ai.x - a.x, ai.z - a.z) < 56) {
+        dodgedShark = true;
+        break;
+      }
+    }
+    if (!dodgedShark) {
+      for (const p of sim.players.values()) {
+        if (p.role === ROLES.SHARK && !p.dead && p.lungeTimer > 0 && Math.hypot(p.x - a.x, p.z - a.z) < 56) {
+          dodgedShark = true;
+          break;
+        }
+      }
+    }
+    if (dodgedShark) {
+      a.lastCloseCallSec = sim.matchTime;
+      a.stamina = Math.min(100, a.stamina + 24);
+      a.stats.closeCalls++;
+      sim.io.to(a.id).emit('game_event', { type: 'close_call', kind: 'shark_dodge', x: a.x, z: a.z });
     }
   }
 

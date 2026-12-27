@@ -402,6 +402,10 @@ export class GameSim {
         return;
       }
       if (a.role === ROLES.TURTLE && a.state === TURTLE_STATE.CARRIED) {
+        // 85ms carry struggle rate-limit prevents scroll-wheel instant-escape exploits!
+        const now = this.matchTime;
+        if (now - (a.lastCarryTapSec ?? -1) < 0.085) return;
+        a.lastCarryTapSec = now;
         tryEscapeCarry(this, a);
         return;
       }

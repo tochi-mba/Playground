@@ -344,6 +344,12 @@ export class LobbyController {
       app.hud.updateControlsLegend();
     });
     $('opt-soft-crab').addEventListener('change', (e) => app.predatorModels.setSoftCrab(e.target.checked));
+    $('opt-spiderverse')?.addEventListener('change', (e) => {
+      const on = e.target.checked;
+      app.sceneMgr.setSpiderVerse(on);
+      app.swarmRenderer.setSpiderVerse(on);
+      app.predatorModels.setSpiderVerse(on);
+    });
     $('opt-sound-radar').addEventListener('change', (e) => {
       app.hud.showSoundRadar = e.target.checked;
       $('sound-radar').classList.toggle('hidden', !e.target.checked);
@@ -569,6 +575,7 @@ export class LobbyController {
       if (app.sceneMgr.biome.id !== state.settings.biome) {
         app.sceneMgr.setBiome(state.settings.biome);
         app.vfx.setBiome(state.settings.biome);
+        app.swarmRenderer.setBiome(state.settings.biome);
         app.beach.build(app.layout, state.settings.biome);
       }
       app.swarmRenderer.showLobbyEggs(state.players, app.layout.nests[1], app.layout);

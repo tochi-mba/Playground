@@ -118,7 +118,7 @@ function buildFloridaCoastline(world) {
   posts.receiveShadow = true;
   world.group.add(posts);
 
-  // 3. Distant warm amber coastal resort lights twinkling far behind the dunes (subtle phototaxis story!)
+  // 3. Distant warm amber coastal resort lights with soft radial bokeh texture (no square pixels!)
   const glowPos = new Float32Array(26 * 3);
   const rng = createRng(90210);
   for (let i = 0; i < 26; i++) {
@@ -128,11 +128,26 @@ function buildFloridaCoastline(world) {
   }
   const glowGeo = new THREE.BufferGeometry();
   glowGeo.setAttribute('position', new THREE.BufferAttribute(glowPos, 3));
+  let bokehTex = world.assets?.textures?.particleMist || null;
+  if (!bokehTex && typeof document !== 'undefined') {
+    const bc = document.createElement('canvas');
+    bc.width = 64;
+    bc.height = 64;
+    const bctx = bc.getContext('2d');
+    const bg = bctx.createRadialGradient(32, 32, 2, 32, 32, 30);
+    bg.addColorStop(0, 'rgba(255,244,210,1)');
+    bg.addColorStop(0.35, 'rgba(255,190,105,0.65)');
+    bg.addColorStop(1, 'rgba(255,150,60,0)');
+    bctx.fillStyle = bg;
+    bctx.fillRect(0, 0, 64, 64);
+    bokehTex = new THREE.CanvasTexture(bc);
+  }
   const glowMat = new THREE.PointsMaterial({
     color: 0xffb360,
-    size: 14,
+    map: bokehTex,
+    size: 24,
     transparent: true,
-    opacity: 0.62,
+    opacity: 0.72,
     depthWrite: false,
     blending: THREE.AdditiveBlending,
   });

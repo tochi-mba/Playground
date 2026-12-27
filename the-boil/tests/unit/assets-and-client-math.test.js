@@ -10,7 +10,13 @@ import { generateBeachLayout } from '../../shared/terrain.js';
 import { SwarmEngine } from '../../shared/swarmMath.js';
 import { TurtleSwarmRenderer } from '../../client/src/render/TurtleSwarmRenderer.js';
 import { PredatorModels } from '../../client/src/render/PredatorModels.js';
-import { applyRadialDeadzone } from '../../client/src/input/InputManager.js';
+import {
+  InputManager,
+  applyRadialDeadzone,
+  detectGamepadType,
+  readGamepadAxes,
+  selectActiveGamepad,
+} from '../../client/src/input/InputManager.js';
 import { VoiceManager } from '../../client/src/audio/VoiceManager.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -192,6 +198,96 @@ describe('Blender 5.3 sculpted GLB models, PBR textures & headless Three.js rend
     assert.equal(VoiceManager.computeProximityGain(500, false), 0);
     assert.ok(VoiceManager.computeProximityGain(500, true) > 0.2, 'Carried screams must propagate up to 750u');
     assert.equal(VoiceManager.computeProximityGain(750, true), 0);
+  });
+
+  it('handles DS4Windows dual-device gamepads, DirectInput axes, role-aware triggers, and egg wiggle', () => {
+    const mkButtons = (pressedIdx = [], triggerVal = 0) =>
+      Array.from({ length: 16 }, (_, i) => ({
+        pressed: pressedIdx.includes(i),
+        value: i === 7 ? triggerVal : pressedIdx.includes(i) ? 1 : 0,
+      }));
+
+    // 1. DS4Windows dual-device: slot 0 raw DirectInput DualShock 4 (resting -1 triggers!) + slot 1 virtual Xbox 360
+    const ds4Raw = {
+      index: 0,
+      id: 'Wireless Controller (STANDARD? No - VID 054C PID 09CC)',
+      mapping: '',
+      connected: true,
+      axes: [0, 0, 0, -1, -1, 0],
+      buttons: mkButtons(),
+    };
+    const xboxVirt = {
+      index: 1,
+      id: 'Xbox 360 Controller (XInput STANDARD GAMEPAD)',
+      mapping: 'standard',
+      connected: true,
+      axes: [0.8, -0.9, 0.5, 0],
+      buttons: mkButtons(),
+    };
+
+    assert.equal(detectGamepadType(ds4Raw.id), 'playstation');
+    assert.equal(detectGamepadType(xboxVirt.id), 'xbox');
+    assert.deepEqual(readGamepadAxes(ds4Raw), { lx: 0, ly: 0, rx: 0, ry: 0 });
+    assert.equal(selectActiveGamepad([ds4Raw, xboxVirt])?.index, 1);
+
+    const origNav = globalThis.navigator;
+    let mockPads = [ds4Raw, xboxVirt];
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: { getGamepads: () => mockPads },
+    });
+
+    try {
+      let attacks = 0;
+      let hatches = 0;
+      let isPred = false;
+      let isEgg = false;
+      const mgr = new InputManager(null, {
+        isPredator: () => isPred,
+        isEggMode: () => isEgg,
+        onAttack: () => attacks++,
+        onHatchTap: () => hatches++,
+      });
+
+      const s1 = mgr.sample(0.016);
+      assert.ok(s1.moveX > 0.5, 'Expected positive moveX from DS4Windows virtual Xbox 360 slot');
+      assert.ok(s1.moveZ > 0.5, 'Expected positive moveZ from DS4Windows virtual Xbox 360 slot');
+      assert.ok(s1.yaw !== 0, 'Expected right-stick yaw change');
+      assert.equal(s1.pitch, 0.08, 'Resting -1 DirectInput triggers on slot 0 must not drift pitch');
+
+      // 2. Simultaneous dual-input (HidHide off): both slots moving & pressing R1/RB -> single onAttack
+      mockPads = [
+        { ...ds4Raw, axes: [0.7, -0.7, 0, -1, -1, 0], buttons: mkButtons([5]) },
+        { ...xboxVirt, axes: [0.7, -0.7, 0, 0], buttons: mkButtons([5]) },
+      ];
+      isPred = true;
+      mgr.sample(0.016);
+      assert.equal(attacks, 1, 'Dual-device active input must NOT double-fire onAttack');
+
+      // Release, then test role-aware R2/RT trigger
+      mockPads = [ds4Raw, { ...xboxVirt, axes: [0, 0, 0, 0], buttons: mkButtons([], 0) }];
+      mgr.sample(0.016);
+
+      // Predator R2 -> attack + onAttack
+      mockPads = [ds4Raw, { ...xboxVirt, axes: [0, 0, 0, 0], buttons: mkButtons([], 0.9) }];
+      const sPred = mgr.sample(0.016);
+      assert.equal(sPred.attack, true);
+      assert.equal(attacks, 2);
+
+      // Turtle R2 -> sprint (not predator attack)
+      isPred = false;
+      const sTurtle = mgr.sample(0.016);
+      assert.equal(sTurtle.sprint, true);
+      assert.equal(sTurtle.attack, false);
+
+      // Egg mode left-stick wiggle -> onHatchTap
+      isEgg = true;
+      mockPads = [ds4Raw, { ...xboxVirt, axes: [0.85, 0, 0, 0], buttons: mkButtons([], 0) }];
+      mgr.sample(0.016);
+      assert.equal(hatches, 1, 'Left-stick wiggle in Egg mode must trigger hatch tap');
+    } finally {
+      Object.defineProperty(globalThis, 'navigator', { configurable: true, value: origNav });
+    }
   });
 
   it('enforces strict <= 1,000 LoC cap across every source file in the-boil/', () => {

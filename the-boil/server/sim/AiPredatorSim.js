@@ -4,6 +4,7 @@ import {
   getBeachHeight,
   getWaterHeight,
   getWaveState,
+  isInsideKelpBed,
   isInsideSeaOats,
   isInsideSeaweed,
   resolveObstacleCollision,
@@ -127,6 +128,7 @@ export function pickAiTarget(sim, x, z, maxDist, waterOnly) {
     const d = Math.hypot(tx - x, tz - z);
     if (d > maxDist) continue;
     if (isInsideSeaweed(tx, tz, sim.layout) || isInsideSeaOats(tx, tz, sim.layout)) continue;
+    if (waterOnly && isInsideKelpBed(tx, tz, sim.layout)) continue;
     if (tz < -320 && sim.layout.nests.some((n) => Math.hypot(tx - n.x, tz - n.z) < n.radius * 0.78)) continue;
 
     let mult = 1.0;
@@ -174,7 +176,7 @@ export function aiPredatorBite(sim, ai, radius) {
         return;
       }
 
-      if (ai.role === ROLES.SHARK || v.state === TURTLE_STATE.FLIPPED) {
+      if (v.state === TURTLE_STATE.FLIPPED) {
         v.dead = true;
         v.state = TURTLE_STATE.DEAD;
         v.isSpectating = true;
@@ -192,7 +194,7 @@ export function aiPredatorBite(sim, ai, radius) {
         return;
       }
 
-      if (ai.role === ROLES.SEAGULL) {
+      if (ai.role === ROLES.SEAGULL || ai.role === ROLES.SHARK) {
         const profile = CARRY_PROFILES[ai.role] || CARRY_PROFILES.seagull;
         v.state = TURTLE_STATE.CARRIED;
         v.carryStruggle = 0;
@@ -266,6 +268,15 @@ export function stepAiPredators(sim, dt) {
         ai.z = clamp(ai.z + ai.vz * dt, -340, 210);
         ai.y = getBeachHeight(ai.x, ai.z, sim.layout) + 0.05;
         ai.yaw = Math.atan2(ai.vx, ai.vz) + Math.PI / 2;
+      } else if (ai.role === ROLES.SHARK) {
+        // Thrashing pelagic shark carry circle beneath the waves!
+        ai.yaw += dt * 1.45;
+        ai.vx = Math.sin(ai.yaw) * 58;
+        ai.vz = Math.cos(ai.yaw) * 58;
+        ai.x = clamp(ai.x + ai.vx * dt, -560, 560);
+        ai.z = clamp(ai.z + ai.vz * dt, 220, 675);
+        const wy = getWaterHeight(ai.x, ai.z, sim.matchTime, sim.layout);
+        ai.y = Math.max(getBeachHeight(ai.x, ai.z, sim.layout) + 3.0, wy - 4.2);
       }
 
       const tid = ai.carryingId;
@@ -277,9 +288,9 @@ export function stepAiPredators(sim, dt) {
           ai.carryTimer = 0;
           ai.state = 'patrol';
         } else {
-          victim.x = ai.x;
-          victim.y = ai.role === ROLES.SEAGULL ? ai.y - 4.5 : ai.y + 1.2;
-          victim.z = ai.z;
+          victim.x = ai.role === ROLES.SHARK ? ai.x + Math.sin(ai.yaw) * 14 : ai.x;
+          victim.y = ai.role === ROLES.SEAGULL ? ai.y - 4.5 : ai.role === ROLES.SHARK ? ai.y - 0.8 : ai.y + 1.2;
+          victim.z = ai.role === ROLES.SHARK ? ai.z + Math.cos(ai.yaw) * 14 : ai.z;
           sim.swarm.x[tid] = victim.x;
           sim.swarm.y[tid] = victim.y;
           sim.swarm.z[tid] = victim.z;
@@ -410,9 +421,10 @@ export function stepAiPredators(sim, dt) {
           ai.state = 'lunge';
           ai.timer = 1.5;
         }
-      } else if (ai.state === 'lunge' && target) {
-        const dx = target.x - ai.x;
-        const dz = target.z - ai.z;
+      } else if (ai.state === 'lunge') {
+        // Commit lunge along locked target vector so players can genuinely juke it!
+        const dx = ai.targetX - ai.x;
+        const dz = ai.targetZ - ai.z;
         const d = Math.hypot(dx, dz) || 1;
         ai.vx = (dx / d) * 78;
         ai.vz = (dz / d) * 78;
@@ -494,22 +506,30 @@ export function stepAiPredators(sim, dt) {
     } else if (ai.role === ROLES.SHARK) {
       const wave = getWaveState(sim.matchTime, ai.x);
       const target = pickAiTarget(sim, ai.x, ai.z, 420, true);
-      if (ai.state === 'telegraph' && target) {
-        const dx = target.x - ai.x;
-        const dz = target.z - ai.z;
-        const d = Math.hypot(dx, dz) || 1;
-        ai.vx = (dx / d) * 62;
-        ai.vz = (dz / d) * 62;
-        ai.x += ai.vx * dt;
-        ai.z += ai.vz * dt;
-        ai.yaw = Math.atan2(dx, dz);
-        if (ai.timer <= 0) {
-          ai.state = 'lunge';
-          ai.timer = 2.0;
+      if (ai.state === 'telegraph') {
+        if (!target) {
+          ai.state = 'patrol';
+          ai.timer = 0.8;
+        } else {
+          ai.targetX = target.x;
+          ai.targetZ = target.z;
+          const dx = target.x - ai.x;
+          const dz = target.z - ai.z;
+          const d = Math.hypot(dx, dz) || 1;
+          ai.vx = (dx / d) * 62;
+          ai.vz = (dz / d) * 62;
+          ai.x += ai.vx * dt;
+          ai.z += ai.vz * dt;
+          ai.yaw = Math.atan2(dx, dz);
+          if (ai.timer <= 0) {
+            ai.state = 'lunge';
+            ai.timer = 2.0;
+          }
         }
-      } else if (ai.state === 'lunge' && target) {
-        const dx = target.x - ai.x;
-        const dz = target.z - ai.z;
+      } else if (ai.state === 'lunge') {
+        // Commit Shark breach/lunge along locked telegraph vector so diving or sidestepping dodges cleanly!
+        const dx = ai.targetX - ai.x;
+        const dz = ai.targetZ - ai.z;
         const d = Math.hypot(dx, dz) || 1;
         ai.vx = (dx / d) * 108;
         ai.vz = (dz / d) * 108;
@@ -526,12 +546,12 @@ export function stepAiPredators(sim, dt) {
         ai.state = 'telegraph';
         ai.targetX = target.x;
         ai.targetZ = target.z;
-        ai.timer = 0.52;
+        ai.timer = 1.05; // Readable JAWS stalking telegraph so turtles can spot the fin & dive!
         sim.io.to(sim.room.code).emit('game_event', {
           type: 'predator_telegraph',
           role: ROLES.SHARK,
-          x: target.x,
-          z: target.z,
+          x: ai.x,
+          z: ai.z,
         });
       } else {
         ai.state = 'patrol';
@@ -546,7 +566,8 @@ export function stepAiPredators(sim, dt) {
       ai.z = clamp(ai.z, Math.max(195, wave.swashZ + 28), 675);
       const waterY = getWaterHeight(ai.x, ai.z, sim.matchTime, sim.layout);
       const floorY = getBeachHeight(ai.x, ai.z, sim.layout) + 2.4;
-      ai.y = Math.max(floorY, waterY - 3.4);
+      // Keep surface-prowling shark dorsal fin prominently slicing the moonlight waves!
+      ai.y = Math.max(floorY, waterY - 2.3);
     }
   }
 }

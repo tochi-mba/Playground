@@ -165,12 +165,15 @@ export class VisualEffects {
     if (biomeId === 'costa_rica_dawn') {
       this._mistMat.color.setHex(0xf7caa0);
       this._mistMat.opacity = 0.13;
+      this.sandRGB = [0.24, 0.21, 0.19]; // Dark wet volcanic sand kicks!
     } else if (biomeId === 'galapagos_dusk') {
       this._mistMat.color.setHex(0xdca0b2);
       this._mistMat.opacity = 0.12;
+      this.sandRGB = [0.50, 0.42, 0.35]; // Ochre volcanic sand kicks!
     } else {
       this._mistMat.color.setHex(0xc2ddf5);
       this._mistMat.opacity = 0.115;
+      this.sandRGB = [0.78, 0.72, 0.58]; // Pale Atlantic quartz sand kicks!
     }
   }
 
@@ -483,6 +486,7 @@ export class VisualEffects {
       const side = i % 2 === 0 ? 1 : -1;
       const spread = (Math.random() - 0.5) * 10;
       const spd = (sprint ? 16 : 9) + Math.random() * 8;
+      const sRgb = this.sandRGB || [0.78, 0.72, 0.58];
       this._emitParticle(
         x + sideX * side * 1.4,
         y + 0.3,
@@ -490,9 +494,9 @@ export class VisualEffects {
         backX * spd + sideX * side * (4 + Math.random() * 5) + spread * 0.3,
         (sprint ? 12 : 7) + Math.random() * 8,
         backZ * spd + sideZ * side * (4 + Math.random() * 5) + spread * 0.3,
-        inWater ? 0.85 : 0.78,
-        inWater ? 0.92 : 0.72,
-        inWater ? 0.98 : 0.58,
+        inWater ? 0.85 : sRgb[0],
+        inWater ? 0.92 : sRgb[1],
+        inWater ? 0.98 : sRgb[2],
         0.38 + Math.random() * 0.25,
         inWater ? 70 : 105
       );

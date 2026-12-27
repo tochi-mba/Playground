@@ -176,6 +176,21 @@ export function generateBeachLayout(seed = 1337, biomeId = 'florida_moonlight') 
     });
   }
 
+  // 22 Underwater Reef Kelp Sanctuaries across the expanded ocean (stealth cover from Sharks!)
+  const kelpBeds = [];
+  for (let i = 0; i < 22; i++) {
+    const x = -540 + rng() * 1080;
+    const z = 265 + rng() * 375;
+    if (kelpBeds.some((k) => Math.hypot(k.x - x, k.z - z) < 54)) continue;
+    kelpBeds.push({
+      id: kelpBeds.length,
+      x,
+      z,
+      radius: 19 + rng() * 9,
+      rot: rng() * Math.PI * 2,
+    });
+  }
+
   return {
     seed,
     biomeId: biome.id,
@@ -183,6 +198,7 @@ export function generateBeachLayout(seed = 1337, biomeId = 'florida_moonlight') 
     footprints,
     driftwoods,
     seaweeds,
+    kelpBeds,
     burrows,
     lanterns,
     mines,
@@ -415,6 +431,17 @@ export function isInsideSeaOats(x, z, layout) {
     const dx = x - o.x;
     const dz = z - o.z;
     if (dx * dx + dz * dz <= r * r) return true;
+  }
+  return false;
+}
+
+export function isInsideKelpBed(x, z, layout) {
+  if (!layout || !layout.kelpBeds || z < 230) return false;
+  for (let i = 0; i < layout.kelpBeds.length; i++) {
+    const k = layout.kelpBeds[i];
+    const dx = x - k.x;
+    const dz = z - k.z;
+    if (dx * dx + dz * dz <= k.radius * k.radius) return true;
   }
   return false;
 }
