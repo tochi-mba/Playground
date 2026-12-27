@@ -39,7 +39,20 @@
 
 @media (pointer: coarse) {
   .key-hatch, .hud-controls-legend, .menu-meta { display: none; }
-  .touch-hatch { display: block; }
+  .touch-hatch {
+    display: block;
+    pointer-events: auto;
+    touch-action: manipulation;
+    min-height: 44px;
+    margin: 6px auto;
+    padding: 0 14px;
+    border: 1px solid #ffc775;
+    border-radius: 8px;
+    background: #3b2a18;
+    color: #fff3d9;
+    font: inherit;
+    font-weight: 700;
+  }
   .hud-bottom-left { pointer-events: none; }
   .hud:has(.context-prompt:not(.hidden)) .director-banner { display: none; }
   .hud-top { top: max(6px, env(safe-area-inset-top)); }

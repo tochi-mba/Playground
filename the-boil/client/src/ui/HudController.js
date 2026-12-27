@@ -89,6 +89,7 @@ export class HudController {
     }
     camera.updateMatrixWorld();
     const occupied = [];
+    let offscreenIndex = 0;
     for (const f of friends) {
       if (!Number.isFinite(f.x)) continue;
       let el = this.tags.get(f.id);
@@ -100,14 +101,25 @@ export class HudController {
         $('turtle-tags').appendChild(el);
         this.tags.set(f.id, el);
       }
-      const point = this.tagPoint.set(f.x, f.y + 3.6, f.z).project(camera);
-      el.hidden = f.state === TURTLE_STATE.EGG || Math.abs(point.x) > 1 ||
-        Math.abs(point.y) > 1 || Math.abs(point.z) > 1;
-      if (el.hidden) continue;
-      if (el.textContent !== f.name) el.textContent = f.name;
+      const point = this.tagPoint.set(f.x, f.y + 5, f.z);
+      point.applyMatrix4(camera.matrixWorldInverse);
+      const behind = point.z >= 0;
+      const side = point.x;
+      point.applyMatrix4(camera.projectionMatrix);
+      const offscreen = behind || Math.abs(point.x) > 0.86 ||
+        Math.abs(point.y) > 0.8 || Math.abs(point.z) > 1;
+      const direction = Math.abs(side) > 4 ? (side < 0 ? '←' : '→') : behind ? '↶' : point.y < 0 ? '↓' : '↑';
+      const name = f.state === TURTLE_STATE.EGG ? f.name + ' · Hatching' : f.name;
+      const label = offscreen ? direction + ' ' + name : name;
+      if (el.textContent !== label) el.textContent = label;
+      el.classList.toggle('offscreen', offscreen);
+      if (offscreen) {
+        el.style.transform = 'translate(0,' + (offscreenIndex++ * 27) + 'px)';
+        continue;
+      }
       const x = Math.max(56, Math.min(innerWidth - 56, (1 + point.x) * innerWidth / 2));
       let y = (1 - point.y) * innerHeight / 2;
-      while (occupied.some(p => Math.abs(p.x - x) < 112 && Math.abs(p.y - y) < 22)) y -= 22;
+      while (occupied.some(p => Math.abs(p.x - x) < 112 && Math.abs(p.y - y) < 22)) y -= 26;
       occupied.push({ x, y });
       el.style.transform = 'translate(' + x + 'px,' + y + 'px) translate(-50%, -100%)';
     }

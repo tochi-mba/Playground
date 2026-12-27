@@ -25,8 +25,9 @@ test('phone guest hatches and crawls with turtle models unavailable', async ({ b
     const guest = sim.players.get(id);
     sim.stepTick();
     await expect(page.locator('#egg-prompt')).toBeVisible();
+    await expect(page.locator('.turtle-tag')).toContainText('Host · Hatching');
     for (let i = 1; i <= 5; i++) {
-      await page.touchscreen.tap(421, 290);
+      await page.tap('#btn-hatch');
       await expect.poll(() => guest.eggProgress).toBeGreaterThanOrEqual(Math.min(1, i * 0.22));
       sim.stepTick();
     }

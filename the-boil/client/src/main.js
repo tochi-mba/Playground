@@ -116,6 +116,7 @@ class BoilApp {
     this._activeArtillery = [];
 
     // Unified cross-platform input controller
+    $('btn-hatch').addEventListener('click', () => this._onHatchTap());
     this.input = new InputManager(this.canvas, {
       isPlaying: () => this.screen === 'playing' && !this.lobby.anyModalOpen(),
       isEggMode: () =>
@@ -292,6 +293,7 @@ class BoilApp {
 
       this.hud.resetForMatch();
       this._setScreen('playing');
+      this.hud.updateHud();
     });
 
     this.socket.on('tick_state', (st) => {
