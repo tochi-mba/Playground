@@ -25,9 +25,18 @@
         </div>
 
         <div class="top-controls">
+          <label class="inline-ctl" title="Turn down vibration loudness while staying in tune (octave-folds into quieter low-RPM range!)">
+            <span>VIBE VOL</span>
+            <input id="opt-vibe-vol" type="range" min="0" max="1" step="0.02" value="0.75" />
+            <span id="opt-vibe-vol-val" class="mono">75%</span>
+          </label>
+          <label class="inline-ctl" title="Toggle heavy Left bass motor (mute it for much quieter desk playback!)">
+            <input id="opt-bass-motor" type="checkbox" checked />
+            <span>Bass Motor</span>
+          </label>
           <label class="inline-ctl" title="Brief boost on note-up and brake on note-down for crisp ERM pitch changes">
             <input id="opt-kickstart" type="checkbox" checked />
-            <span>Kickstart Boost</span>
+            <span>Kickstart</span>
           </label>
           <label class="inline-ctl" title="0% = pure controller buzz only!">
             <span>SPEAKER</span>

@@ -34,6 +34,7 @@ export class AutoTuner {
     if (this.running) return { ok: false, error: 'Calibration already running.' };
     this.running = true;
     this._cancelFlag = false;
+    this.motor.bypassVolume = true;
 
     const micRes = await this.mic.start();
     if (!micRes.ok) {
@@ -131,6 +132,7 @@ export class AutoTuner {
         strongCount: strongOk ? strongRaw.length : 0,
       };
     } finally {
+      this.motor.bypassVolume = false;
       this.motor.silence();
       this.running = false;
     }

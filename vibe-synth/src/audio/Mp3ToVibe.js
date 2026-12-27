@@ -215,17 +215,22 @@ export class Mp3VibePlayer {
 
     let weak = 0;
     let strong = 0;
-    if (this.mode === 'melody_bass') {
+    const vol = this.motor.volume;
+    const bassOn = this.motor.bassEnabled;
+    if (vol <= 0.01) {
+      this.motor.setTarget(0, 0);
+    } else if (this.mode === 'melody_bass') {
+      const melCap = this.motor.getMelodyMaxPwm();
       if (f.melodyHz > 0 && f.melodyAmp > 0.14) {
-        weak = this.motor.calibration.hzToPwm('weak', f.melodyHz).pwm;
+        weak = this.motor.calibration.hzToPwm('weak', f.melodyHz, melCap).pwm;
       } else if (f.melodyAmp > 0.45) {
-        weak = f.melodyAmp * 0.45;
+        weak = Math.min(melCap, f.melodyAmp * 0.45 * vol);
       }
-      strong = f.bassAmp > 0.25 ? Math.min(1, f.bassAmp) : 0;
+      strong = bassOn && vol >= 0.22 && f.bassAmp > 0.25 ? Math.min(1, f.bassAmp * Math.pow((vol - 0.2) / 0.8, 1.2)) : 0;
       this.motor.setTarget(weak, strong);
     } else {
-      strong = f.bassAmp > 0.18 ? Math.min(1, f.bassAmp * 1.1) : 0;
-      weak = f.melodyAmp > 0.22 ? Math.min(1, f.melodyAmp * 0.95) : 0;
+      strong = bassOn && f.bassAmp > 0.18 ? Math.min(1, f.bassAmp * 1.1 * vol) : 0;
+      weak = f.melodyAmp > 0.22 ? Math.min(1, f.melodyAmp * 0.95 * vol) : 0;
       this.motor.setTarget(weak, strong);
     }
 

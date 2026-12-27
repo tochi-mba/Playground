@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { detectPitchHz, foldHzIntoRange, hzToMidi, midiToNoteName } from '../src/audio/PitchDetector.js';
-import { MotorCalibration, fitMonotonicCurve, selectVibrationGamepad } from '../src/motor/RumbleMotor.js';
+import { MotorCalibration, RumbleMotor, fitMonotonicCurve, selectVibrationGamepad } from '../src/motor/RumbleMotor.js';
 import { BUILT_IN_SONGS } from '../src/audio/SongLibrary.js';
 import { analyzeAudioToVibeFrames } from '../src/audio/Mp3ToVibe.js';
 
@@ -65,6 +65,21 @@ describe('VIBE SYNTH — YIN pitch detection, motor calibration, songs & MP3 ana
     assert.ok(cal.setCurve('weak', noisy));
     const mid = cal.hzToPwm('weak', 120);
     assert.ok(mid.pwm > 0.4 && mid.pwm < 0.8);
+
+    // Pitch-preserving quiet cap: 170 Hz folds down an octave to 85 Hz and stays <= 50% PWM!
+    const quiet = cal.hzToPwm('weak', 170, 0.50);
+    assert.ok(quiet.pwm <= 0.50, `Quiet PWM cap violated: ${quiet.pwm}`);
+    assert.equal(quiet.octavesShifted, -1);
+
+    const motor = new RumbleMotor();
+    motor.calibration.setCurve('weak', noisy);
+    motor.setBassEnabled(false);
+    const noBass = motor.playHz(110, 60);
+    assert.equal(noBass.strong, 0);
+    motor.setVolume(0);
+    const muted = motor.playHz(110, 60);
+    assert.equal(muted.weak, 0);
+    assert.equal(muted.strong, 0);
   });
 
   it('prefers vibration-capable XInput gamepad slot (DS4Windows safe)', () => {

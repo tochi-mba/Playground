@@ -63,8 +63,9 @@ class VibeSynthApp {
   _pianoNoteOn(midi, hz) {
     this.songPlayer.pause();
     this.mp3Player.pause();
-    const mapped = this.motor.calibration.hzToPwm('weak', hz);
-    this.motor.setTarget(mapped.pwm, 0);
+    const melCap = this.motor.getMelodyMaxPwm();
+    const mapped = this.motor.calibration.hzToPwm('weak', hz, melCap);
+    this.motor.playHz(hz, 0);
     const foldTxt = mapped.octavesShifted !== 0 ? ` (folded ${mapped.octavesShifted > 0 ? '+' : ''}${mapped.octavesShifted} oct)` : '';
     $('piano-readout').textContent = `${midiToNoteName(midi)} · ${hz.toFixed(1)} Hz → ${Math.round(mapped.pwm * 100)}% PWM${foldTxt}`;
     $('now-playing-note').textContent = `Note: ${midiToNoteName(midi)}`;
@@ -172,6 +173,14 @@ class VibeSynthApp {
   }
 
   _bindEvents() {
+    $('opt-vibe-vol').addEventListener('input', (e) => {
+      const v = Number(e.target.value);
+      $('opt-vibe-vol-val').textContent = `${Math.round(v * 100)}%`;
+      this.motor.setVolume(v);
+    });
+    $('opt-bass-motor').addEventListener('change', (e) => {
+      this.motor.setBassEnabled(e.target.checked);
+    });
     $('opt-kickstart').addEventListener('change', (e) => {
       this.motor.kickstart = e.target.checked;
     });

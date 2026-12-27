@@ -134,15 +134,32 @@ export class MotorCalibration {
     };
   }
 
-  hzToPwm(motor = 'weak', targetHz = 110) {
+  _pwmToHz(curve, pwm) {
+    if (pwm <= curve[0].pwm) return curve[0].hz;
+    const last = curve[curve.length - 1];
+    if (pwm >= last.pwm) return last.hz;
+    for (let i = 0; i < curve.length - 1; i++) {
+      const a = curve[i];
+      const b = curve[i + 1];
+      if (pwm >= a.pwm && pwm <= b.pwm) {
+        const t = (pwm - a.pwm) / Math.max(0.001, b.pwm - a.pwm);
+        return a.hz + t * (b.hz - a.hz);
+      }
+    }
+    return last.hz;
+  }
+
+  hzToPwm(motor = 'weak', targetHz = 110, maxPwmCap = 1.0) {
     if (!targetHz || targetHz <= 0) return { pwm: 0, foldedHz: 0, octavesShifted: 0 };
     const curve = this.data[motor] || DEFAULT_CALIBRATION.weak;
     const minHz = curve[0].hz;
-    const maxHz = curve[curve.length - 1].hz;
+    const rawMaxHz = curve[curve.length - 1].hz;
+    const capPwm = Math.max(curve[0].pwm, Math.min(1.0, maxPwmCap));
+    const maxHz = capPwm < 0.999 ? Math.max(minHz * 1.15, this._pwmToHz(curve, capPwm)) : rawMaxHz;
     const { foldedHz, octavesShifted } = foldHzIntoRange(targetHz, minHz, maxHz);
 
     if (foldedHz <= minHz) return { pwm: curve[0].pwm, foldedHz, octavesShifted };
-    if (foldedHz >= maxHz) return { pwm: curve[curve.length - 1].pwm, foldedHz, octavesShifted };
+    if (foldedHz >= maxHz) return { pwm: Math.min(capPwm, curve[curve.length - 1].pwm), foldedHz, octavesShifted };
 
     for (let i = 0; i < curve.length - 1; i++) {
       const a = curve[i];
@@ -151,13 +168,13 @@ export class MotorCalibration {
         const span = Math.max(0.01, b.hz - a.hz);
         const t = (foldedHz - a.hz) / span;
         return {
-          pwm: Math.max(0, Math.min(1, a.pwm + t * (b.pwm - a.pwm))),
+          pwm: Math.max(0, Math.min(capPwm, a.pwm + t * (b.pwm - a.pwm))),
           foldedHz,
           octavesShifted,
         };
       }
     }
-    return { pwm: 0.5, foldedHz, octavesShifted };
+    return { pwm: Math.min(capPwm, 0.5), foldedHz, octavesShifted };
   }
 }
 
@@ -185,6 +202,9 @@ export class RumbleMotor {
     this.onStatus = onStatus;
     this.calibration = new MotorCalibration();
     this.kickstart = true;
+    this.volume = 0.75; // 0..1 pitch-preserving loudness control!
+    this.bassEnabled = true;
+    this.bypassVolume = false;
     this.targetWeak = 0;
     this.targetStrong = 0;
     this.currentWeak = 0;
@@ -194,8 +214,25 @@ export class RumbleMotor {
     this._brakeWeakUntil = 0;
     this._brakeStrongUntil = 0;
     this._loopTimer = null;
+    this._dutyTick = 0;
     this._padName = '';
     this._connected = false;
+  }
+
+  setVolume(v) {
+    this.volume = Math.max(0, Math.min(1, Number(v) || 0));
+    if (this.volume <= 0.01) this.silence();
+  }
+
+  setBassEnabled(on) {
+    this.bassEnabled = Boolean(on);
+    if (!this.bassEnabled) this.targetStrong = 0;
+  }
+
+  getMelodyMaxPwm() {
+    if (this.bypassVolume) return 1.0;
+    if (this.volume <= 0.01) return 0;
+    return 0.28 + this.volume * 0.72;
   }
 
   start() {
@@ -229,8 +266,19 @@ export class RumbleMotor {
   }
 
   playHz(melodyHz, bassHz = 0, melodyAmp = 1.0, bassAmp = 1.0) {
-    const wPwm = melodyHz > 0 ? this.calibration.hzToPwm('weak', melodyHz).pwm * Math.max(0.25, Math.min(1, melodyAmp)) : 0;
-    const sPwm = bassHz > 0 ? this.calibration.hzToPwm('strong', bassHz).pwm * Math.max(0.25, Math.min(1, bassAmp)) : 0;
+    if (!this.bypassVolume && this.volume <= 0.01) {
+      this.setTarget(0, 0);
+      return { weak: 0, strong: 0 };
+    }
+    const melCap = this.getMelodyMaxPwm();
+    const wPwm = melodyHz > 0
+      ? this.calibration.hzToPwm('weak', melodyHz, melCap).pwm * Math.max(0.35, Math.min(1, melodyAmp))
+      : 0;
+    let sPwm = 0;
+    if (bassHz > 0 && this.bassEnabled && (this.bypassVolume || this.volume >= 0.22)) {
+      const bassScale = this.bypassVolume ? 1.0 : Math.pow((this.volume - 0.2) / 0.8, 1.2);
+      sPwm = this.calibration.hzToPwm('strong', bassHz, Math.max(0.26, bassScale)).pwm * Math.max(0.25, Math.min(1, bassAmp)) * bassScale;
+    }
     this.setTarget(wPwm, sPwm);
     return { weak: wPwm, strong: sPwm };
   }
@@ -262,14 +310,25 @@ export class RumbleMotor {
     }
 
     const now = performance.now();
+    this._dutyTick = (this._dutyTick + 1) % 4;
     let w = this.targetWeak;
     let s = this.targetStrong;
+    const boostScale = this.bypassVolume ? 1.0 : this.volume;
 
     if (w > 0 && now < this._brakeWeakUntil) w = 0;
-    else if (w > 0 && now < this._boostWeakUntil) w = Math.min(1, w + 0.42);
+    else if (w > 0 && now < this._boostWeakUntil) w = Math.min(1, w + 0.42 * boostScale);
 
     if (s > 0 && now < this._brakeStrongUntil) s = 0;
-    else if (s > 0 && now < this._boostStrongUntil) s = Math.min(1, s + 0.45);
+    else if (s > 0 && now < this._boostStrongUntil) s = Math.min(1, s + 0.45 * boostScale);
+
+    // Whisper mode below 25% volume: gentle micro-duty gating keeps low notes super quiet!
+    if (!this.bypassVolume && this.volume > 0.01 && this.volume < 0.25) {
+      const duty = 0.35 + (this.volume / 0.25) * 0.65;
+      if (this._dutyTick / 4 >= duty) {
+        w = 0;
+        s = 0;
+      }
+    }
 
     this.currentWeak = w;
     this.currentStrong = s;
