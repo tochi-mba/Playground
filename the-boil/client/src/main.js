@@ -168,6 +168,7 @@ class BoilApp {
 
   _resetMenuPreview() {
     this.sceneMgr.setBiome(this.menuBiome);
+    this.vfx.setBiome(this.menuBiome);
     this.layout = generateBeachLayout(1337, this.menuBiome);
     this.beach.build(this.layout, this.menuBiome);
     this.swarm.init(420, 1337, this.layout);
@@ -216,6 +217,7 @@ class BoilApp {
       this._stoopPending = false;
 
       this.sceneMgr.setBiome(snap.biome);
+      this.vfx.setBiome(snap.biome);
       this.beach.build(this.layout, snap.biome);
       this.predatorModels.setSoftCrab(Boolean(snap.settings?.softCrab || $('opt-soft-crab').checked));
 
@@ -481,8 +483,8 @@ class BoilApp {
         getBeachHeight(a.x, a.z, this.layout),
         getWaterHeight(a.x, a.z, this.renderTime, this.layout)
       );
-      // High-altitude LMB hold stoops smoothly WITHOUT burning a miss; low-altitude click snatches right away!
-      if (a.y > surfY + 46) {
+      // High-altitude LMB hold stoops smoothly & auto-snatches when skimming low; low-altitude click snatches right away!
+      if (a.y > surfY + 54) {
         this._stoopPending = true;
         return;
       }
@@ -499,7 +501,7 @@ class BoilApp {
         getBeachHeight(a.x, a.z, this.layout),
         getWaterHeight(a.x, a.z, this.renderTime, this.layout)
       );
-      if (a.y <= surfY + 50) {
+      if (a.y <= surfY + 56) {
         this._emitGrabAttempt();
       }
     }
@@ -781,6 +783,10 @@ class BoilApp {
       if (this._predTrackTimer > 0.14) {
         this._predTrackTimer = 0;
         this.beach.stampPredatorTrack(visActor.x, visActor.z, visActor.yaw, visActor.role);
+      }
+      if (speed > 26 && this._kickTimer > 0.16) {
+        this._kickTimer = 0;
+        this.vfx.spawnSandPuff(visActor.x, visActor.y + 0.8, visActor.z, 0xd8c3a2, visActor.role === ROLES.CRAB ? 5 : 7);
       }
     } else if (visActor.role === ROLES.SHARK && speed > 6) {
       if (this._kickTimer > (visActor.lunge ? 0.06 : 0.11)) {

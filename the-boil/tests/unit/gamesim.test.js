@@ -708,4 +708,44 @@ describe('Asymmetric live-carry escape & predator counterplay', () => {
     assert.ok(emitted.some((e) => e.event === 'game_event' && e.payload.type === 'carry_escaped' && e.payload.turtleId === aiTid));
     sim.stop();
   });
+
+  it('supports Gull hold-LMB auto-snatch skim and expanded deep-ocean Shark pelagic diving', () => {
+    const { io } = createCapturingIo();
+    // 1. Gull auto-snatches while holding LMB and skimming low over a crawling hatchling
+    const gRoom = makeRoom([{ id: 'g1', name: 'Gull', assignedRole: ROLES.SEAGULL }]);
+    const gSim = new GameSim({ io, room: gRoom, seed: 930, onMatchEnd: () => {} });
+    gSim.matchTime = 12;
+    const gull = gSim.players.get('g1');
+    const tid = 1; // non-feisty AI hatchling
+    gSim.swarm.state[tid] = TURTLE_STATE.CRAWL;
+    gSim.swarm.x[tid] = 0;
+    gSim.swarm.z[tid] = -80;
+    gull.x = 0;
+    gull.z = -92;
+    gull.yaw = 0;
+    gull.y = getBeachHeight(0, -92, gSim.layout) + 18;
+    gull.input.yaw = 0;
+    gull.input.attack = true;
+    gSim._recordHistory();
+    gSim._stepPlayer(gull, 1 / 30);
+    assert.ok(gull.stats.aiEaten >= 1 || gull.carryingId >= 0, 'Hold-LMB low skim must auto-snatch prey cleanly');
+    gSim.stop();
+
+    // 2. Shark can swim deep into the expanded ocean beyond old z=560 & dive below -15u
+    const sRoom = makeRoom([{ id: 's1', name: 'ReefShark', assignedRole: ROLES.SHARK }]);
+    const sSim = new GameSim({ io, room: sRoom, seed: 931, onMatchEnd: () => {} });
+    sSim.matchTime = 12;
+    const shark = sSim.players.get('s1');
+    shark.x = 0;
+    shark.z = 740;
+    shark.yaw = 0;
+    shark.input.yaw = 0;
+    shark.input.moveZ = 1;
+    shark.input.dive = true;
+    for (let k = 0; k < 25; k++) sSim._stepPlayer(shark, 1 / 30);
+    assert.ok(shark.z > 740 && shark.z < WORLD.MAX_Z, `Shark should roam expanded deep ocean past z=740 (got z=${shark.z})`);
+    const wy = getWaterHeight(shark.x, shark.z, sSim.matchTime, sSim.layout);
+    assert.ok(shark.y < wy - 14, `Deep-ocean submerged Shark must dive deep beneath surface (y=${shark.y}, wy=${wy})`);
+    sSim.stop();
+  });
 });

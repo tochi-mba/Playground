@@ -109,9 +109,9 @@ export class PredatorModels {
         void main() {
           float r = length(vUv);
           if (r > 1.0) discard;
-          float ring = exp(-pow((r - 0.88) / 0.07, 2.0));
-          float dotC = exp(-pow(r / 0.14, 2.0)) * 0.45;
-          gl_FragColor = vec4(uColor, (ring + dotC) * uAlpha);
+          float ring = exp(-pow((r - 0.86) / 0.085, 2.0));
+          float softFill = exp(-pow(r / 0.26, 2.0)) * 0.22;
+          gl_FragColor = vec4(uColor, (ring + softFill) * uAlpha);
         }
       `,
     });
@@ -228,8 +228,19 @@ export class PredatorModels {
       parts.legsR = [];
       if (model) {
         const clone = model.clone(true);
+        const chitinMat = new THREE.MeshPhysicalMaterial({
+          color: 0xffffff,
+          vertexColors: true,
+          normalMap: tex.turtleNormal || null,
+          normalScale: new THREE.Vector2(0.42, 0.42),
+          roughness: 0.44,
+          metalness: 0.02,
+          clearcoat: 0.34,
+          clearcoatRoughness: 0.26,
+        });
         clone.traverse((c) => {
           if (c.isMesh) {
+            c.material = chitinMat;
             c.castShadow = true;
             c.receiveShadow = true;
             if (c.name === 'ClawL') parts.clawL = c;
@@ -385,38 +396,47 @@ export class PredatorModels {
       const waterH = getWaterHeight(actor.x, actor.z, time, layout);
       const surfH = Math.max(groundH, waterH);
       const agl = Math.max(0, actor.y - surfH);
-      const lead = Math.max(22, Math.min(130, agl * 0.95));
+      const inStrike = agl <= 54;
+      const lead = inStrike ? Math.max(14, agl * 0.45) : Math.max(24, Math.min(120, agl * 0.85));
       tx = actor.x + Math.sin(yaw) * lead;
       tz = actor.z + Math.cos(yaw) * lead;
       ty = Math.max(getBeachHeight(tx, tz, layout), getWaterHeight(tx, tz, time, layout)) + 0.85;
-      const inStrike = agl <= 46;
-      radius = inStrike ? 22 : 28;
+      radius = inStrike ? 24 : 26;
       color = inStrike ? 0xffae4c : 0x9ec0e8;
-      alpha = inStrike ? 0.65 + Math.sin(time * 14) * 0.15 : 0.26;
+      alpha = inStrike ? 0.44 + Math.sin(time * 14) * 0.08 : 0.16;
     } else if (actor.role === 'shark') {
       tx = actor.x + Math.sin(yaw) * 32;
       tz = actor.z + Math.cos(yaw) * 32;
       ty = Math.max(getBeachHeight(tx, tz, layout) + 0.9, getWaterHeight(tx, tz, time, layout) + 0.55);
-      radius = 20;
+      radius = 19;
       color = actor.lunge ? 0xff6e4a : 0x6ce5c4;
-      alpha = actor.lunge ? 0.62 : 0.32;
+      alpha = actor.lunge ? 0.36 : 0.16;
     } else if (actor.role === 'crab') {
       tx = actor.x + Math.sin(yaw) * (actor.burrowed ? 30 : 24);
       tz = actor.z + Math.cos(yaw) * (actor.burrowed ? 30 : 24);
-      ty = getBeachHeight(tx, tz, layout) + 0.85;
-      radius = actor.burrowed ? 22 : 16;
-      color = actor.burrowed ? 0xffae4c : 0xdccbb0;
-      alpha = actor.burrowed ? 0.55 : 0.28;
+      ty = getBeachHeight(tx, tz, layout) + 0.65;
+      radius = actor.burrowed ? 21 : 15;
+      color = actor.burrowed ? 0xffb35c : 0xc4b299;
+      alpha = actor.burrowed ? 0.34 : 0.13;
     } else if (actor.role === 'raccoon') {
       tx = actor.x + Math.sin(yaw) * 26;
       tz = actor.z + Math.cos(yaw) * 26;
-      ty = getBeachHeight(tx, tz, layout) + 0.85;
-      radius = 18;
-      color = 0xe8c488;
-      alpha = 0.30;
+      ty = getBeachHeight(tx, tz, layout) + 0.65;
+      radius = 17;
+      color = 0xd8b888;
+      alpha = 0.14;
     }
 
     this.aimRing.position.set(tx, ty, tz);
+    // Align diegetic reticle cleanly with beach terrain normal so it NEVER clips diagonally into sloped sand!
+    if (layout && actor.role !== 'shark') {
+      const n = getBeachNormal(tx, tz, layout, this._tmpNorm);
+      this._tmpVec.set(n.x, n.y, n.z);
+      this._qSlope.setFromUnitVectors(UP, this._tmpVec);
+      this.aimRing.quaternion.copy(this._qSlope);
+    } else {
+      this.aimRing.quaternion.identity();
+    }
     this.aimRing.scale.setScalar(radius);
     this.aimRingMat.uniforms.uColor.value.setHex(color);
     this.aimRingMat.uniforms.uAlpha.value = alpha;
@@ -555,18 +575,33 @@ export class PredatorModels {
         } else {
           entry.smoothSlope.identity();
         }
-        // Subtle authentic sideways scuttle body cant when darting fast (snaps claws-first on lunge/stop!)
-        const activeMove = item.burrowed ? 0 : Math.min(1, speed / 22);
-        const moveAngle = speed > 10 ? Math.atan2(vx, vz) : entry.smoothYaw;
-        let latDiff = moveAngle - entry.smoothYaw;
-        while (latDiff > Math.PI) latDiff -= Math.PI * 2;
-        while (latDiff < -Math.PI) latDiff += Math.PI * 2;
-        const targetCant = (item.lunge || item.snap || item.burrowed) ? 0 : Math.max(-0.42, Math.min(0.42, Math.sin(latDiff) * 0.45 * activeMove));
-        entry.smoothCant += (targetCant - entry.smoothCant) * Math.min(1, dt * 10);
+        // Authentic 90-degree sideways crab scuttle! Crabs ALWAYS move perpendicular to their carapace/eyes,
+        // whipping claws-first ONLY when stopped, telegraphing, or snapping/biting!
+        const activeMove = item.burrowed ? 0 : Math.min(1, speed / 20);
+        if (entry.crabBodyYaw === undefined) entry.crabBodyYaw = entry.smoothYaw;
+        let desiredBodyYaw = entry.smoothYaw;
+        const attacking = Boolean(item.snap || item.state === 'telegraph');
+        if (!item.burrowed && !attacking && speed > 4.5) {
+          const moveAngle = Math.atan2(vx, vz);
+          const candA = moveAngle + Math.PI / 2;
+          const candB = moveAngle - Math.PI / 2;
+          let diffA = candA - entry.smoothYaw;
+          while (diffA > Math.PI) diffA -= Math.PI * 2;
+          while (diffA < -Math.PI) diffA += Math.PI * 2;
+          let diffB = candB - entry.smoothYaw;
+          while (diffB > Math.PI) diffB -= Math.PI * 2;
+          while (diffB < -Math.PI) diffB += Math.PI * 2;
+          // Prefer whichever sideways orientation keeps eyes/claws angled closest to aim yaw!
+          desiredBodyYaw = Math.abs(diffA) <= Math.abs(diffB) ? candA : candB;
+        }
+        let dBody = desiredBodyYaw - entry.crabBodyYaw;
+        while (dBody > Math.PI) dBody -= Math.PI * 2;
+        while (dBody < -Math.PI) dBody += Math.PI * 2;
+        entry.crabBodyYaw += dBody * Math.min(1, dt * 14);
 
-        this._qYaw.setFromAxisAngle(UP, entry.smoothYaw + entry.smoothCant);
-        entry.gaitPhase += dt * (activeMove * 20.0);
-        const bodyBob = activeMove * Math.sin(entry.gaitPhase * 2) * 0.24;
+        this._qYaw.setFromAxisAngle(UP, entry.crabBodyYaw);
+        entry.gaitPhase += dt * (activeMove * 28.0);
+        const bodyBob = activeMove * Math.sin(entry.gaitPhase * 2) * 0.22;
         mesh.position.y += bodyBob;
         mesh.quaternion.copy(entry.smoothSlope).multiply(this._qYaw);
 
@@ -574,17 +609,17 @@ export class PredatorModels {
           parts.burrowMound.visible = Boolean(item.burrowed);
         }
 
-        // FIXED LEG-LIFT ROTATION SIGNS: legsL (-X) lift UP with NEGATIVE rotZ; legsR (+X) lift UP with POSITIVE rotZ!
-        const amp = activeMove * 0.36;
+        // Authentic lateral metachronal 8-leg sideways scuttling wave!
+        const amp = activeMove * 0.42;
         parts.legsL?.forEach((leg, i) => {
-          const ph = entry.gaitPhase + (i % 2 === 0 ? 0 : Math.PI);
-          leg.rotation.y = Math.sin(ph) * amp;
-          leg.rotation.z = -Math.max(0, Math.cos(ph)) * amp * 0.82;
+          const ph = entry.gaitPhase + i * 1.45;
+          leg.rotation.y = Math.sin(ph) * amp * 0.42;
+          leg.rotation.z = -Math.max(0, Math.cos(ph)) * amp * 0.96;
         });
         parts.legsR?.forEach((leg, i) => {
-          const ph = entry.gaitPhase + (i % 2 === 0 ? Math.PI : 0);
-          leg.rotation.y = Math.sin(ph) * amp;
-          leg.rotation.z = Math.max(0, Math.cos(ph)) * amp * 0.82;
+          const ph = entry.gaitPhase + i * 1.45 + Math.PI;
+          leg.rotation.y = Math.sin(ph) * amp * 0.42;
+          leg.rotation.z = Math.max(0, Math.cos(ph)) * amp * 0.96;
         });
         if (parts.clawL && parts.clawR) {
           const snapping = Boolean(item.snap || item.lunge || item.state === 'telegraph' || item.state === 'lunge');

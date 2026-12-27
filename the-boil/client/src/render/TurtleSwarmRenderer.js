@@ -283,9 +283,11 @@ function patchSwarmTurtleShader(shader, isDepth = false) {
         /* glsl */ `
         #include <lights_physical_fragment>
         #ifdef USE_CLEARCOAT
-          material.clearcoat = mix(0.04, 0.34, vWetness);
-          material.clearcoatRoughness = mix(0.55, 0.26, vWetness);
+          material.clearcoat = mix(0.08, 0.48, vWetness);
+          material.clearcoatRoughness = mix(0.48, 0.18, vWetness);
         #endif
+        float shellRim = pow(1.0 - max(dot(normalize(normal), normalize(vViewPosition)), 0.0), 3.4);
+        totalEmissiveRadiance += vec3(0.14, 0.20, 0.24) * shellRim * (0.35 + 0.65 * vWetness);
         `
       );
   }

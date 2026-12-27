@@ -71,11 +71,11 @@ export class VisualEffects {
     this._mistGeo = new THREE.BufferGeometry();
     this._mistGeo.setAttribute('position', new THREE.BufferAttribute(this._mPos, 3));
     this._mistMat = new THREE.PointsMaterial({
-      color: 0xd8e6f5,
-      size: 46.0,
+      color: 0xc2ddf5,
+      size: 52.0,
       map: assets?.textures?.particleMist || null,
       transparent: true,
-      opacity: 0.045,
+      opacity: 0.115,
       depthWrite: false,
       sizeAttenuation: true,
     });
@@ -158,6 +158,20 @@ export class VisualEffects {
     this._bAge[i] = 0;
     this._bDur[i] = dur;
     this._bGrav[i] = grav;
+  }
+
+  setBiome(biomeId) {
+    if (!this._mistMat) return;
+    if (biomeId === 'costa_rica_dawn') {
+      this._mistMat.color.setHex(0xf7caa0);
+      this._mistMat.opacity = 0.13;
+    } else if (biomeId === 'galapagos_dusk') {
+      this._mistMat.color.setHex(0xdca0b2);
+      this._mistMat.opacity = 0.12;
+    } else {
+      this._mistMat.color.setHex(0xc2ddf5);
+      this._mistMat.opacity = 0.115;
+    }
   }
 
   setAssets(assets) {

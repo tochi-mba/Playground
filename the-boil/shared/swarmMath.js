@@ -58,6 +58,7 @@ export class SwarmEngine {
     this._tmpPos = { x: 0, z: 0 };
     this._tmpNorm = { x: 0, y: 1, z: 0 };
     this._tmpWave = { phase: 0, cycle01: 0, swashZ: 210, flowVelZ: 0, breakCrestZ: 300, breakerHeight: 0, intensity: 0, isSurging: false, isBackwash: false };
+    this._activeLanterns = [];
     this._tickCount = 0;
   }
 
@@ -296,7 +297,13 @@ export class SwarmEngine {
   step(dt, matchTime, layout, options = {}) {
     this._tickCount++;
     const resolveObstacles = options.resolveObstacles !== false;
-    const activeLanterns = layout.lanterns ? layout.lanterns.filter((l) => l.active) : [];
+    const activeLanterns = this._activeLanterns;
+    activeLanterns.length = 0;
+    if (layout.lanterns) {
+      for (let l = 0; l < layout.lanterns.length; l++) {
+        if (layout.lanterns[l].active) activeLanterns.push(layout.lanterns[l]);
+      }
+    }
     const threats = options.threats || null; // [{ x, z, radius, kind: 'gull'|'ground'|'shark'|'mine' }]
     const invCell = 1 / GRID_CELL;
     let newlyEscaped = 0;

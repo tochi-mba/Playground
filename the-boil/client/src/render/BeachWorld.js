@@ -83,12 +83,10 @@ export class BeachWorld {
   }
 
   build(layout, biomeId = 'florida_moonlight') {
+    if (this.terrainMesh?.geometry) this.terrainMesh.geometry.dispose();
+    if (this.waterGeo) this.waterGeo.dispose();
     while (this.group.children.length > 0) {
-      const child = this.group.children.pop();
-      child.traverse?.((node) => {
-        if (node.geometry && node.geometry.dispose) node.geometry.dispose();
-      });
-      this.group.remove(child);
+      this.group.remove(this.group.children.pop());
     }
     this.seaweedMeshes = [];
     this.driftwoodMeshes = [];
@@ -128,7 +126,7 @@ export class BeachWorld {
     for (let i = 0; i < pos.count; i++) {
       // Stretch only the outer rows into distant dunes, keeping the playfield dense.
       const x = pos.getX(i);
-      const z = pos.getZ(i) + 300;
+      const z = pos.getZ(i) + 460;
       const side = Math.max(0, (Math.abs(x) - 760) / 220);
       const inland = Math.max(0, (-z - 515) / 85);
       const wx = x + Math.sign(x) * side * side * 1300;
@@ -136,10 +134,14 @@ export class BeachWorld {
       pos.setX(i, wx);
       pos.setZ(i, wz);
       const y = getBeachHeight(wx, wz, this.layout);
-      const ridge = Math.max(side, inland) * THREE.MathUtils.smoothstep(200 - wz, 0, 280);
-      const relief = this.biome.id === 'galapagos_dusk' ? 245 : 98;
-      const dunes = 0.62 + 0.23 * Math.sin(wx * 0.012 + wz * 0.007)
-        + 0.13 * Math.cos(wx * 0.021 - wz * 0.015) + 0.06 * Math.sin(wx * 0.047);
+      const ridge = Math.max(side, inland) * THREE.MathUtils.smoothstep(200 - wz, 0, 320);
+      // Broad wind-carved coastal bluffs & natural low dunes (eliminates egg-carton sine humps!)
+      const relief = this.biome.id === 'galapagos_dusk' ? 112 : this.biome.id === 'costa_rica_dawn' ? 88 : 56;
+      const dunes =
+        0.58 +
+        0.24 * Math.sin(wx * 0.0042 + wz * 0.0031) +
+        0.12 * Math.cos(wx * 0.0085 - wz * 0.0062) +
+        0.06 * Math.sin(wx * 0.017 + wz * 0.011);
       pos.setY(i, y + ridge * relief * dunes);
 
       // Bake gentle geometric cavity AO inside footprint craters, nests & burrows!
@@ -180,6 +182,9 @@ export class BeachWorld {
       uDryColor: { value: new THREE.Color(this.biome.sandDry) },
       uWetColor: { value: new THREE.Color(this.biome.sandWet) },
       uMoonColor: { value: new THREE.Color(this.biome.moonColor) },
+      uMoonDir: { value: new THREE.Vector3(...this.biome.moonDir).normalize() },
+      uSkyHorizon: { value: new THREE.Color(this.biome.skyHorizon) },
+      uQuartzSparkle: { value: this.biome.id === 'florida_moonlight' ? 1.0 : this.biome.id === 'galapagos_dusk' ? 0.55 : 0.35 },
       uTracks: { value: this.trackTex },
       uTrails: { value: this.trailTex },
       uContact: { value: new THREE.Vector3(0, -1000, 0) },
@@ -209,7 +214,7 @@ export class BeachWorld {
           vCavity = aCavity;
           vTrackUv = vec2(
             (sandWp.x - (-700.0)) / 1400.0,
-            (sandWp.z - (-500.0)) / 1060.0
+            (sandWp.z - (-500.0)) / 1380.0
           );
           `
         );
@@ -225,6 +230,9 @@ export class BeachWorld {
           uniform vec3 uDryColor;
           uniform vec3 uWetColor;
           uniform vec3 uMoonColor;
+          uniform vec3 uMoonDir;
+          uniform vec3 uSkyHorizon;
+          uniform float uQuartzSparkle;
           uniform sampler2D uTracks;
           uniform sampler2D uTrails;
           uniform vec3 uContact;
@@ -292,6 +300,20 @@ export class BeachWorld {
           float nearFade = 1.0 - smoothstep(16.0, 65.0, distance(cameraPosition, vSandWorldPos));
           float grit = nearFade > 0.01 ? sandNoise(vSandWorldPos.xz * 6.5) : 0.5;
           sandAlbedo *= 1.0 + nearFade * (grit - 0.5) * 0.36;
+          // Sparkling dry-sand quartz micro-crystals catching grazing moonlight/sunlight!
+          if (nearFade > 0.02 && airWetFilm < 0.5) {
+            float glint = smoothstep(0.955, 0.996, sandNoise(vSandWorldPos.xz * 15.5 + floor(cameraPosition.xz * 0.08) * 0.01));
+            sandAlbedo += uMoonColor * glint * nearFade * (1.0 - airWetFilm) * uQuartzSparkle * 0.85;
+          }
+          // Mirror-wet swash sand reflects a shimmering grazing Moonlight/Sunrise Road + sky Fresnel!
+          if (airWetFilm > 0.05) {
+            vec3 Vw = normalize(cameraPosition - vSandWorldPos);
+            vec3 Nw = normalize(vec3(0.0, 1.0, 0.06));
+            vec3 Hw = normalize(normalize(uMoonDir) + Vw);
+            float wetStreak = pow(max(dot(Nw, Hw), 0.0), 42.0) * 0.85 + pow(max(dot(Nw, Hw), 0.0), 12.0) * 0.16;
+            float wetFresnel = pow(1.0 - max(dot(Nw, Vw), 0.0), 3.2);
+            sandAlbedo += (uMoonColor * wetStreak + uSkyHorizon * wetFresnel * 0.38) * airWetFilm;
+          }
           // Grayscale prints leave red and green equal. Blood uses the difference.
           float blood = smoothstep(0.015, 0.45, marks.r - marks.g);
           sandAlbedo = mix(sandAlbedo, vec3(0.20, 0.008, 0.004) * sandTex, blood * 0.96);
@@ -407,9 +429,15 @@ export class BeachWorld {
         uMoonColor: { value: new THREE.Color(this.biome.moonColor) },
         uSkyHorizon: { value: new THREE.Color(this.biome.skyHorizon) },
         uFogColor: { value: new THREE.Color(this.biome.fogColor) },
+        uUwFogColor: {
+          value: new THREE.Color(
+            this.biome.id === 'costa_rica_dawn' ? 0x10363e : this.biome.id === 'galapagos_dusk' ? 0x092c3a : 0x062838
+          ),
+        },
         uFogDensity: { value: this.biome.fogDensity },
         uFoamMap: { value: foamTex },
         uHasFoamMap: { value: foamTex ? 1.0 : 0.0 },
+        uBioStrength: { value: this.biome.bioStrength ?? 0.6 },
         uDirectOutput: { value: this._directOutput ? 1.0 : 0.0 },
       },
       vertexShader: /* glsl */ `
@@ -499,9 +527,11 @@ export class BeachWorld {
         uniform vec3 uMoonColor;
         uniform vec3 uSkyHorizon;
         uniform vec3 uFogColor;
+        uniform vec3 uUwFogColor;
         uniform float uFogDensity;
         uniform sampler2D uFoamMap;
         uniform float uHasFoamMap;
+        uniform float uBioStrength;
         uniform float uDirectOutput;
 
         varying vec3 vWorldPos;
@@ -574,9 +604,9 @@ export class BeachWorld {
 
             float distU = length(cameraPosition - vWorldPos);
             float uwFog = 1.0 - exp(-0.0066 * 0.0066 * distU * distU);
-            uwCol = mix(uwCol, vec3(0.024, 0.157, 0.220), clamp(uwFog, 0.0, 1.0));
-
-            gl_FragColor = vec4(uwCol, 0.94);
+            uwCol = mix(uwCol, uUwFogColor, clamp(uwFog, 0.0, 1.0));
+            float uwEdge = smoothstep(-2.0, 26.0, dEdge);
+            gl_FragColor = vec4(uwCol, 0.94 * uwEdge);
             if (uDirectOutput > 0.5) {
               #include <tonemapping_fragment>
               #include <colorspace_fragment>
@@ -599,9 +629,10 @@ export class BeachWorld {
           vec3 skyRefl = mix(uSkyHorizon * 1.15, uMoonColor * 0.55, fresnel);
           waterCol = mix(waterCol, skyRefl, clamp(fresnel * 0.72, 0.0, 0.82));
 
-          float moonSpecTight = pow(max(dot(N, H), 0.0), 140.0) * 2.8;
-          float moonSpecBroad = pow(max(dot(N, H), 0.0), 22.0) * 0.32;
-          waterCol += uMoonColor * (moonSpecTight + moonSpecBroad);
+          float moonSpecPin = pow(max(dot(N, H), 0.0), 320.0) * 4.8;
+          float moonSpecTight = pow(max(dot(N, H), 0.0), 120.0) * 2.4;
+          float moonSpecBroad = pow(max(dot(N, H), 0.0), 22.0) * 0.36;
+          waterCol += uMoonColor * (moonSpecPin + moonSpecTight + moonSpecBroad);
 
           // Cellular Voronoi coastal foam lace webbing (Blender-baked foam_lace.png!)
           float foamWeb = 0.0;
@@ -624,6 +655,12 @@ export class BeachWorld {
           float totalFoam = clamp(meniscus + swashTrail + breakFoam + spindrift * 0.6, 0.0, 1.0);
 
           vec3 foamLit = uFoamColor * (0.68 + 0.35 * max(dot(N, L), 0.0));
+          // Natural subtle bioluminescent dinoflagellate cyan shimmer along turbulent night surf foam!
+          if (uBioStrength > 0.05) {
+            float bioNoise = smoothstep(0.48, 0.86, noise(vWorldPos.xz * 0.14 + vec2(uTime * 0.35, -uTime * 0.55)));
+            float bioZone = clamp(meniscus * 1.15 + breakFoam * 0.85, 0.0, 1.0);
+            foamLit += vec3(0.08, 0.78, 0.98) * bioNoise * bioZone * uBioStrength * 0.52;
+          }
           vec3 col = mix(waterCol, foamLit, totalFoam);
 
           // ZERO-SEAM Fresnel-balanced transparency: look steeply down into clear reef water to see Shark & swimmers,
@@ -844,6 +881,15 @@ export class BeachWorld {
     }
     if (this.kelpShader) {
       this.kelpShader.uniforms.uTime.value = time;
+    }
+    if (this.palmShader) {
+      this.palmShader.uniforms.uTime.value = time;
+    }
+    if (this.fireflyMat) {
+      this.fireflyMat.uniforms.uTime.value = time;
+    }
+    if (this.lighthouseBeam) {
+      this.lighthouseBeam.rotation.y = time * 0.34;
     }
 
     for (let i = 0; i < this.seaweedMeshes.length; i++) {

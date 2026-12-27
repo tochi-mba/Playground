@@ -13,6 +13,10 @@ const CINEMATIC_GRADE_SHADER = {
     tDiffuse: { value: null },
     uTime: { value: 0 },
     uUnderwater: { value: 0 },
+    uWetLens: { value: 0 },
+    uSpeedRush: { value: 0 },
+    uNightSense: { value: 0 },
+    uSenseColor: { value: new THREE.Vector3(0.45, 0.95, 0.82) },
     uVignette: { value: 0.24 },
     uTint: { value: new THREE.Vector3(1.0, 1.0, 1.0) },
   },
@@ -27,6 +31,10 @@ const CINEMATIC_GRADE_SHADER = {
     uniform sampler2D tDiffuse;
     uniform float uTime;
     uniform float uUnderwater;
+    uniform float uWetLens;
+    uniform float uSpeedRush;
+    uniform float uNightSense;
+    uniform vec3 uSenseColor;
     uniform float uVignette;
     uniform vec3 uTint;
     varying vec2 vUv;
@@ -65,7 +73,17 @@ const CINEMATIC_GRADE_SHADER = {
         uwCol += vec3(0.08, 0.20, 0.24) * godRays * 0.55;
         col = mix(col, uwCol, uUnderwater * 0.88);
       } else {
-        col = texture2D(tDiffuse, uv).rgb * uTint;
+        vec2 sUv = uv;
+        if (uWetLens > 0.01) {
+          float rad = length(uv - 0.5);
+          float drop = sin(uv.x * 26.0 + uTime * 2.0) * cos(uv.y * 22.0 - uTime * 3.8);
+          sUv = clamp(uv + (uv - 0.5) * drop * 0.008 * uWetLens * smoothstep(0.2, 0.72, rad), 0.001, 0.999);
+        }
+        col = texture2D(tDiffuse, sUv).rgb * uTint;
+        if (uWetLens > 0.01) {
+          float rimSpec = smoothstep(0.32, 0.75, length(uv - 0.5)) * uWetLens * 0.10;
+          col += vec3(0.45, 0.78, 0.95) * rimSpec;
+        }
       }
 
       // Gentle cinematic contrast lift & warm-highlight / cool-shadow split tone
@@ -73,10 +91,25 @@ const CINEMATIC_GRADE_SHADER = {
       col = mix(col, col * vec3(0.95, 0.99, 1.06), (1.0 - smoothstep(0.0, 0.45, luma)) * 0.18);
       col = mix(col, col * vec3(1.04, 1.01, 0.96), smoothstep(0.5, 1.2, luma) * 0.14);
 
-      // Soft natural lens vignette
+      // Role sensory immersion: Raccoon Keen Ears / Shark Electro-Sense crisp shadow clarity!
+      if (uNightSense > 0.01) {
+        float lSense = dot(col, vec3(0.2126, 0.7152, 0.0722));
+        vec3 lifted = col * 1.18 + uSenseColor * (0.045 + smoothstep(0.0, 0.35, lSense) * 0.055);
+        col = mix(col, lifted, uNightSense * 0.52);
+      }
+
+      // Kinetic speed-rush radial peripheral blur & wind tunnel (Gull stoop-dive / Shark breach!)
       vec2 centered = vUv - 0.5;
-      float vig = 1.0 - dot(centered, centered) * uVignette * 2.0;
-      col *= clamp(vig, 0.65, 1.0);
+      float radDist = length(centered);
+      if (uSpeedRush > 0.01 && radDist > 0.24) {
+        vec2 rDir = centered * (0.012 * uSpeedRush * smoothstep(0.24, 0.72, radDist));
+        vec3 cBlur = (texture2D(tDiffuse, clamp(vUv - rDir, 0.001, 0.999)).rgb + texture2D(tDiffuse, clamp(vUv - rDir * 2.0, 0.001, 0.999)).rgb) * 0.5 * uTint;
+        col = mix(col, cBlur, uSpeedRush * 0.48 * smoothstep(0.24, 0.72, radDist));
+      }
+
+      // Soft natural lens vignette (tightens slightly during high-speed dive!)
+      float vig = 1.0 - dot(centered, centered) * (uVignette + uSpeedRush * 0.14) * 2.0;
+      col *= clamp(vig, 0.62, 1.0);
 
       // Fine 8-bit anti-banding film dither (eliminates night sky gradient steps!)
       float dither = (hash12(gl_FragCoord.xy + fract(uTime) * 17.0) - 0.5) / 140.0;
@@ -118,6 +151,11 @@ export class SceneManager {
     this.camPitch = 0.16;
     this.trauma = 0;
     this.underwaterBlend = 0;
+    this._wetLens = 0;
+    this._wasSubmerged = false;
+    this._speedRush = 0;
+    this._nightSense = 0;
+    this._senseColor = new THREE.Vector3(0.45, 0.95, 0.82);
     this._airFogColor = new THREE.Color(0x0e1d30);
     this._uwFogColor = new THREE.Color(0x062938);
     this._fogBoostActive = false;
@@ -154,12 +192,15 @@ export class SceneManager {
       side: THREE.BackSide,
       depthWrite: false,
       uniforms: {
-        uTopColor: { value: new THREE.Color(0x050d1b) },
-        uHorizonColor: { value: new THREE.Color(0x1a314e) },
+        uTopColor: { value: new THREE.Color(0x030916) },
+        uMidColor: { value: new THREE.Color(0x0a1c38) },
+        uHorizonColor: { value: new THREE.Color(0x1a385c) },
         uMoonDir: { value: new THREE.Vector3(0.18, 0.34, 0.92).normalize() },
-        uMoonColor: { value: new THREE.Color(0xc2d8fa) },
+        uMoonColor: { value: new THREE.Color(0xcce2ff) },
         uTime: { value: 0 },
         uCloudTint: { value: new THREE.Color(0x284361) },
+        uStarStrength: { value: 1.0 },
+        uCelestialMode: { value: 0.0 },
         uUnderwater: { value: 0 },
         uUwColor: { value: new THREE.Color(0x062838) },
         uDirectOutput: { value: 0 },
@@ -174,10 +215,13 @@ export class SceneManager {
       `,
       fragmentShader: /* glsl */ `
         uniform vec3 uTopColor;
+        uniform vec3 uMidColor;
         uniform vec3 uHorizonColor;
         uniform vec3 uMoonDir;
         uniform vec3 uMoonColor;
         uniform vec3 uCloudTint;
+        uniform float uStarStrength;
+        uniform float uCelestialMode;
         uniform float uTime;
         uniform float uUnderwater;
         uniform vec3 uUwColor;
@@ -217,61 +261,85 @@ export class SceneManager {
           float elev = max(0.0, d.y);
           float h = clamp(d.y * 1.15 + 0.06, 0.0, 1.0);
 
-          // Rayleigh atmospheric sky gradient + coastal horizon mist glow
-          vec3 col = mix(uHorizonColor, uTopColor, pow(h, 0.58));
-          float horizonBand = exp(-abs(d.y - 0.025) * 10.5);
-          col += mix(uHorizonColor, uMoonColor, 0.25) * horizonBand * 0.42;
+          // 3-stop Rayleigh/Mie atmospheric sky gradient (horizon -> vibrant mid-band -> zenith!)
+          vec3 lowMid = mix(uHorizonColor, uMidColor, smoothstep(0.0, 0.34, h));
+          vec3 col = mix(lowMid, uTopColor, smoothstep(0.24, 0.95, pow(h, 0.72)));
+          float horizonBand = exp(-abs(d.y - 0.025) * 9.5);
+          col += mix(uHorizonColor, uMoonColor, 0.38) * horizonBand * (uCelestialMode > 0.5 ? 0.62 : 0.42);
 
-          // Subtle Milky Way faint nebula band high overhead (guarded to skip 4-octave fbm on dark sky!)
-          float mwAxis = abs(d.x * 0.72 + d.z * 0.42 - d.y * 0.55);
-          float mw = exp(-mwAxis * mwAxis * 9.0) * smoothstep(0.14, 0.52, elev);
-          if (mw > 0.01) {
-            float mwTex = fbm(d.xz / (elev + 0.35) * 3.5);
-            col += vec3(0.09, 0.13, 0.20) * mw * mwTex * 0.55;
+          // Wide Mie forward-scattering solar/lunar atmospheric glow around the celestial body
+          float md = max(dot(d, mDir), 0.0);
+          col += uMoonColor * pow(md, 4.5) * (uCelestialMode > 0.5 ? 0.34 : 0.14);
+
+          // Subtle Milky Way faint nebula band high overhead (strongest on midnight Florida biome!)
+          if (uStarStrength > 0.25) {
+            float mwAxis = abs(d.x * 0.72 + d.z * 0.42 - d.y * 0.55);
+            float mw = exp(-mwAxis * mwAxis * 9.0) * smoothstep(0.14, 0.52, elev);
+            if (mw > 0.01) {
+              float mwTex = fbm(d.xz / (elev + 0.35) * 3.5);
+              col += vec3(0.09, 0.13, 0.22) * mw * mwTex * 0.58 * uStarStrength;
+            }
           }
 
-          // Anti-aliased crisp circular stars (two scales, subtle color temperature)
-          if (elev > 0.05) {
+          // Anti-aliased crisp circular stars + periodic subtle shooting star on starry nights!
+          if (elev > 0.05 && uStarStrength > 0.05) {
             vec2 sp = d.xz / (elev + 0.28) * 95.0;
             vec2 sid = floor(sp);
             vec2 sf = fract(sp) - 0.5;
             float sh = hash(sid);
-            if (sh > 0.986) {
+            if (sh > 0.985) {
               vec2 off = vec2(hash(sid + 13.7), hash(sid + 41.3)) - 0.5;
               float distStar = length(sf - off * 0.55);
               float core = smoothstep(0.18, 0.02, distStar);
               float twinkle = 0.72 + 0.28 * sin(uTime * 1.9 + sh * 628.0);
               vec3 starTint = mix(vec3(0.78, 0.88, 1.0), vec3(1.0, 0.90, 0.76), fract(sh * 91.7));
-              col += starTint * core * twinkle * smoothstep(0.05, 0.36, elev) * 1.1;
+              col += starTint * core * twinkle * smoothstep(0.05, 0.36, elev) * 1.15 * uStarStrength;
+            }
+            if (uStarStrength > 0.45 && elev > 0.28) {
+              float cyc = mod(uTime, 19.0);
+              if (cyc < 1.05) {
+                float p = cyc / 1.05;
+                vec2 mPos = vec2(-0.55 + p * 0.95, 0.62 - p * 0.24);
+                vec2 sPos = vec2(d.x, d.y);
+                vec2 dirM = normalize(vec2(0.95, -0.24));
+                vec2 relM = sPos - mPos;
+                float along = dot(relM, dirM);
+                float perp = abs(dot(relM, vec2(-dirM.y, dirM.x)));
+                float streak = smoothstep(0.0055, 0.0, perp) * smoothstep(-0.14, 0.0, along) * smoothstep(0.015, 0.0, along);
+                col += vec3(0.95, 0.98, 1.0) * streak * sin(p * 3.14159) * 1.45 * uStarStrength;
+              }
             }
           }
 
-          // Drifting layered coastal clouds with moonlit silver-lining Mie scattering!
+          // Drifting layered coastal clouds with golden/crimson sunrise-sunset or moonlit silver-lining Mie scattering!
           if (elev > 0.015) {
             vec2 cloudUv = d.xz / (elev + 0.22) * 1.35 + vec2(uTime * 0.008, -uTime * 0.004);
             float c1 = fbm(cloudUv);
             float c2 = fbm(cloudUv * 2.15 + vec2(3.1, -1.7));
-            float cloudMask = smoothstep(0.46, 0.80, c1 * 0.72 + c2 * 0.35) * smoothstep(0.015, 0.22, elev) * (1.0 - smoothstep(0.68, 0.98, elev) * 0.45);
-            float mdCloud = max(dot(d, mDir), 0.0);
-            float silverLining = pow(mdCloud, 6.0) * 0.95 + pow(mdCloud, 32.0) * 1.25;
-            vec3 cloudCol = uCloudTint * (0.42 + 0.45 * c2) + uMoonColor * silverLining * (0.35 + 0.65 * (1.0 - c1));
-            col = mix(col, cloudCol, cloudMask * 0.72);
+            float cloudMask = smoothstep(0.44, 0.79, c1 * 0.72 + c2 * 0.35) * smoothstep(0.015, 0.22, elev) * (1.0 - smoothstep(0.68, 0.98, elev) * 0.45);
+            float silverLining = pow(md, 5.0) * (uCelestialMode > 0.5 ? 1.45 : 0.95) + pow(md, 28.0) * 1.35;
+            vec3 cloudCol = uCloudTint * (0.44 + 0.48 * c2) + uMoonColor * silverLining * (0.35 + 0.65 * (1.0 - c1));
+            col = mix(col, cloudCol, cloudMask * 0.78);
           }
 
-          // Detailed lunar mare disc + atmospheric corona halo
-          float md = max(dot(d, mDir), 0.0);
-          col += uMoonColor * pow(md, 10.0) * 0.30;
-          col += uMoonColor * pow(md, 90.0) * 0.68;
-          float disc = smoothstep(0.9983, 0.9991, md);
+          // Celestial body: detailed cratered Full Moon (mode 0) vs Blazing Dawn/Sunset Solar Disc (mode 1/2)!
+          col += uMoonColor * pow(md, 10.0) * (uCelestialMode > 0.5 ? 0.55 : 0.30);
+          col += uMoonColor * pow(md, 80.0) * (uCelestialMode > 0.5 ? 1.15 : 0.68);
+          float discEdge = uCelestialMode > 0.5 ? 0.9968 : 0.9983;
+          float disc = smoothstep(discEdge, discEdge + 0.0009, md);
           if (disc > 0.001) {
-            // Subtle lunar craters/maria variation across the disc
-            vec3 upRef = vec3(0.0, 1.0, 0.0);
-            vec3 rightM = normalize(cross(upRef, mDir));
-            vec3 upM = cross(mDir, rightM);
-            vec2 mUv = vec2(dot(d - mDir, rightM), dot(d - mDir, upM)) * 42.0;
-            float maria = fbm(mUv * 1.4 + 2.3);
-            vec3 moonFace = mix(vec3(0.76, 0.80, 0.86), vec3(1.05, 1.03, 0.98), smoothstep(0.32, 0.68, maria));
-            col = mix(col, moonFace * 1.55, disc);
+            if (uCelestialMode > 0.5) {
+              vec3 sunCore = mix(uMoonColor * 1.55, vec3(1.9, 1.65, 1.25), smoothstep(discEdge + 0.0004, discEdge + 0.0018, md));
+              col = mix(col, sunCore, disc);
+            } else {
+              vec3 upRef = vec3(0.0, 1.0, 0.0);
+              vec3 rightM = normalize(cross(upRef, mDir));
+              vec3 upM = cross(mDir, rightM);
+              vec2 mUv = vec2(dot(d - mDir, rightM), dot(d - mDir, upM)) * 42.0;
+              float maria = fbm(mUv * 1.4 + 2.3);
+              vec3 moonFace = mix(vec3(0.76, 0.80, 0.86), vec3(1.08, 1.05, 1.00), smoothstep(0.32, 0.68, maria));
+              col = mix(col, moonFace * 1.65, disc);
+            }
           }
 
           if (uUnderwater > 0.005) {
@@ -404,9 +472,13 @@ export class SceneManager {
     this.baseFogDensity = b.fogDensity;
 
     this.skyMat.uniforms.uTopColor.value.setHex(b.skyTop);
+    this.skyMat.uniforms.uMidColor.value.setHex(b.skyMid ?? b.skyHorizon);
     this.skyMat.uniforms.uHorizonColor.value.setHex(b.skyHorizon);
     this.skyMat.uniforms.uMoonColor.value.setHex(b.moonColor);
-    this.skyMat.uniforms.uCloudTint.value.setHex(b.skyHorizon).lerp(new THREE.Color(b.moonColor), 0.25);
+    this.skyMat.uniforms.uCloudTint.value.setHex(b.skyMid ?? b.skyHorizon).lerp(new THREE.Color(b.moonColor), 0.34);
+    this.skyMat.uniforms.uStarStrength.value = b.starStrength ?? 1.0;
+    this.skyMat.uniforms.uCelestialMode.value =
+      b.celestialType === 'sunrise' ? 1.0 : b.celestialType === 'sunset' ? 2.0 : 0.0;
 
     this._moonDir.set(...b.moonDir).normalize();
     this.skyMat.uniforms.uMoonDir.value.copy(this._moonDir);
@@ -420,9 +492,9 @@ export class SceneManager {
     this.hemiLight.intensity = b.hemiIntensity;
 
     if (this.gradePass) {
-      if (b.id === 'costa_rica_dawn') this.gradePass.uniforms.uTint.value.set(1.03, 0.99, 0.96);
-      else if (b.id === 'galapagos_dusk') this.gradePass.uniforms.uTint.value.set(1.02, 0.98, 1.01);
-      else this.gradePass.uniforms.uTint.value.set(0.98, 1.0, 1.03);
+      if (b.id === 'costa_rica_dawn') this.gradePass.uniforms.uTint.value.set(1.05, 0.99, 0.93);
+      else if (b.id === 'galapagos_dusk') this.gradePass.uniforms.uTint.value.set(1.02, 0.98, 1.02);
+      else this.gradePass.uniforms.uTint.value.set(0.96, 1.0, 1.05);
     }
 
     this._rebuildEnvironmentIBL();
@@ -499,6 +571,13 @@ export class SceneManager {
   addShake(amount) {
     // Trauma accumulates cleanly [0..1] and decays quadratically for tactile camera punch
     this.trauma = Math.min(1.0, this.trauma + amount * 0.28);
+  }
+
+  triggerSensePulse(role) {
+    this._nightSense = 1.0;
+    if (role === 'shark') this._senseColor.set(0.32, 0.88, 1.0);
+    else if (role === 'crab') this._senseColor.set(0.92, 0.72, 0.38);
+    else this._senseColor.set(0.42, 0.92, 0.76);
   }
 
   resize() {
@@ -693,9 +772,9 @@ export class SceneManager {
       height = actor.diving ? 14 : 20;
       lookAhead = 95;
     } else if (actor.role === 'crab') {
-      dist = actor.burrowed ? 24 : 33;
-      height = actor.burrowed ? 15 : 19;
-      lookAhead = 28;
+      dist = actor.burrowed ? 20 : 33;
+      height = actor.burrowed ? 9.5 : 19;
+      lookAhead = actor.burrowed ? 36 : 28;
     } else if (actor.role === 'raccoon') {
       dist = 54;
       height = 28;
@@ -728,7 +807,7 @@ export class SceneManager {
     const groundAtCam = getBeachHeight(desiredX, desiredZ, layout);
     const waterAtDesired = getWaterHeight(desiredX, desiredZ, time, layout);
     const isSubmergedCam = isDivingTurtle || isSubmergedShark;
-    const clearance = isBurrowedCrab ? 1.8 : isSubmergedCam ? 2.2 : actor.role === 'turtle' ? 5.2 : 5.8;
+    const clearance = isBurrowedCrab ? 1.4 : isSubmergedCam ? 2.2 : actor.role === 'turtle' ? 5.2 : 5.8;
     let desiredY = Math.max(rawY, groundAtCam + clearance);
 
     if (isSubmergedCam && waterAtDesired > groundAtCam + 5.0) {
@@ -791,6 +870,21 @@ export class SceneManager {
     // Strict camera-submerged underwater transition (NEVER tints the sky above water!)
     const waterAtCam = getWaterHeight(this.camPos.x, this.camPos.z, time, layout);
     const camSubmerged = this.camPos.y < waterAtCam - 0.35;
+    if (this._wasSubmerged && !camSubmerged) {
+      this._wetLens = 1.0;
+    }
+    this._wasSubmerged = camSubmerged;
+    this._wetLens = Math.max(0, this._wetLens - safeDt * 0.45);
+    const targetRush =
+      isDivingGull && gullSpeed > 105
+        ? Math.min(1, (gullSpeed - 105) / 65)
+        : isLungingPred && actor.role === 'shark'
+          ? 0.75
+          : isLungingPred
+            ? 0.35
+            : 0;
+    this._speedRush += (targetRush - this._speedRush) * (1 - Math.exp(-8.0 * safeDt));
+    this._nightSense = Math.max(isBurrowedCrab ? 0.35 : 0, this._nightSense - safeDt * 0.32);
     const targetUW = camSubmerged ? 1.0 : 0.0;
     this.underwaterBlend += (targetUW - this.underwaterBlend) * (1 - Math.exp(-10.0 * safeDt));
     if (this.scene.fog) {
@@ -838,6 +932,10 @@ export class SceneManager {
     if (this.gradePass) {
       this.gradePass.uniforms.uTime.value = time;
       this.gradePass.uniforms.uUnderwater.value = this.underwaterBlend;
+      this.gradePass.uniforms.uWetLens.value = this._wetLens;
+      this.gradePass.uniforms.uSpeedRush.value = this._speedRush;
+      this.gradePass.uniforms.uNightSense.value = this._nightSense;
+      this.gradePass.uniforms.uSenseColor.value.copy(this._senseColor);
     }
     if (this.composer && this.quality !== 'laptop') {
       this.composer.render();

@@ -8,6 +8,7 @@ export function handleSensePings(app, { role, pings = [], silent = false, origin
   const color = role === ROLES.SHARK ? 0x62e5ff : role === ROLES.CRAB ? 0xe0b566 : 0x6ce5c4;
   const hexStr = role === ROLES.SHARK ? '#62e5ff' : role === ROLES.CRAB ? '#e0b566' : '#6ce5c4';
   if (!silent) {
+    app.sceneMgr?.triggerSensePulse?.(role);
     if (role === ROLES.SHARK) app.sound.playElectroSense(pings.length);
     else if (role === ROLES.RACCOON) app.sound.playKeenEars(pings.length);
     if (Number.isFinite(originX) && Number.isFinite(originZ)) {

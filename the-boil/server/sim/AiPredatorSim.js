@@ -265,7 +265,7 @@ export function stepAiPredators(sim, dt) {
         ai.x = clamp(ai.x + ai.vx * dt, -560, 560);
         ai.z = clamp(ai.z + ai.vz * dt, -340, 210);
         ai.y = getBeachHeight(ai.x, ai.z, sim.layout) + 0.05;
-        ai.yaw = Math.atan2(ai.vx, ai.vz);
+        ai.yaw = Math.atan2(ai.vx, ai.vz) + Math.PI / 2;
       }
 
       const tid = ai.carryingId;
@@ -342,7 +342,7 @@ export function stepAiPredators(sim, dt) {
         ai.vx = vx;
         ai.vz = vz;
         ai.x = clamp(ai.x + vx * dt, -560, 560);
-        ai.z = clamp(ai.z + vz * dt, -360, 260);
+        ai.z = clamp(ai.z + vz * dt, -360, 540);
         ai.y += (108 - ai.y) * Math.min(1, dt * 2.8);
         ai.yaw = Math.atan2(vx, vz);
         if (ai.timer <= 0) {
@@ -419,7 +419,7 @@ export function stepAiPredators(sim, dt) {
         ai.x += (dx / d) * Math.min(d, 78 * dt);
         ai.z += (dz / d) * Math.min(d, 78 * dt);
         resolveObstacleCollision(ai, 5.5, sim.layout);
-        ai.yaw = Math.atan2(dx, dz);
+        ai.yaw = Math.atan2(dx, dz) + Math.PI / 2;
         if (d < 15 || ai.timer <= 0) {
           if (d < 18) aiPredatorBite(sim, ai, 18);
           ai.state = 'patrol';
@@ -493,7 +493,7 @@ export function stepAiPredators(sim, dt) {
       ai.y = getBeachHeight(ai.x, ai.z, sim.layout) + 0.05;
     } else if (ai.role === ROLES.SHARK) {
       const wave = getWaveState(sim.matchTime, ai.x);
-      const target = pickAiTarget(sim, ai.x, ai.z, 340, true);
+      const target = pickAiTarget(sim, ai.x, ai.z, 420, true);
       if (ai.state === 'telegraph' && target) {
         const dx = target.x - ai.x;
         const dz = target.z - ai.z;
@@ -519,8 +519,8 @@ export function stepAiPredators(sim, dt) {
         if (d < 20 || ai.timer <= 0) {
           if (d < 22) aiPredatorBite(sim, ai, 22);
           ai.state = 'patrol';
-          ai.eatLock = 1.9;
-          ai.timer = 1.2;
+          ai.eatLock = 2.2;
+          ai.timer = 1.4;
         }
       } else if (target && ai.timer <= 0) {
         ai.state = 'telegraph';
@@ -543,7 +543,7 @@ export function stepAiPredators(sim, dt) {
         ai.z += vz * dt;
         ai.yaw = Math.atan2(vx, vz);
       }
-      ai.z = clamp(ai.z, Math.max(195, wave.swashZ + 28), 505);
+      ai.z = clamp(ai.z, Math.max(195, wave.swashZ + 28), 675);
       const waterY = getWaterHeight(ai.x, ai.z, sim.matchTime, sim.layout);
       const floorY = getBeachHeight(ai.x, ai.z, sim.layout) + 2.4;
       ai.y = Math.max(floorY, waterY - 3.4);

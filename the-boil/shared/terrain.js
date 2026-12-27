@@ -273,7 +273,7 @@ export function getBeachHeightBase(x, z) {
     h = Math.pow(t, 1.32) * 56 - 6.0;
   } else {
     const t = (z - 220) / 340;
-    h = -6.0 - t * 34;
+    h = -6.0 - Math.min(44, t * 28);
   }
 
   // Upper dune rolling hummocks

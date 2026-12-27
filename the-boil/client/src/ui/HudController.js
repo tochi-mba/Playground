@@ -371,7 +371,7 @@ export class HudController {
           getWaterHeight(a.x, a.z, app.renderTime, app.layout)
         );
         const agl = Math.max(0, a.y - surfY);
-        const inZone = agl <= 46;
+        const inZone = agl <= 54;
         gaugeLbl.textContent = inZone ? `STRIKE ZONE (${Math.round(agl)}u)` : `ALTITUDE ${Math.round(agl)}u`;
         gaugeBar.style.width = `${Math.max(5, Math.min(100, Math.round((1 - agl / 150) * 100)))}%`;
         gaugeBar.classList.toggle('teal', inZone);

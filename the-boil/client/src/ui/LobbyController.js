@@ -566,7 +566,11 @@ export class LobbyController {
       .join('');
 
     if (app.screen === 'lobby') {
-      if (app.sceneMgr.biome.id !== state.settings.biome) app.sceneMgr.setBiome(state.settings.biome);
+      if (app.sceneMgr.biome.id !== state.settings.biome) {
+        app.sceneMgr.setBiome(state.settings.biome);
+        app.vfx.setBiome(state.settings.biome);
+        app.beach.build(app.layout, state.settings.biome);
+      }
       app.swarmRenderer.showLobbyEggs(state.players, app.layout.nests[1], app.layout);
       app.voice.syncPeers(state.players, app.myId);
     }

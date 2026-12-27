@@ -72,7 +72,7 @@ export function spawnPredatorActor(sim, actor, role) {
     actor.yaw = Math.PI;
   } else if (role === ROLES.SHARK) {
     actor.x = -240 + sim.rng() * 480;
-    actor.z = 315;
+    actor.z = 365;
     actor.y = Math.max(
       getBeachHeight(actor.x, actor.z, sim.layout) + 4.8,
       getWaterHeight(actor.x, actor.z, sim.matchTime, sim.layout) - 5.0
@@ -178,32 +178,33 @@ export function handlePredatorAbility(sim, a) {
     }
     sim.io.to(a.id).emit('sense_pings', { role: ROLES.RACCOON, pings, originX: a.x, originZ: a.z });
   } else if (a.role === ROLES.SHARK) {
-    a.abilityCooldown = 6.5;
-    a.senseTimer = 0.45;
+    a.abilityCooldown = 6.0;
+    a.senseTimer = 0.55;
+    a.chaseTimer = 3.5; // Blood-in-the-water hunting speed surge!
     const wave = getWaveState(sim.matchTime, a.x);
     const minWaterZ = wave.swashZ - 12;
     const pings = [];
     for (const other of sim.players.values()) {
       if (other.role !== ROLES.TURTLE || other.dead || other.survived) continue;
       if (other.z < minWaterZ) continue;
-      if (Math.hypot(other.x - a.x, other.z - a.z) < 420) {
+      if (Math.hypot(other.x - a.x, other.z - a.z) < 560) {
         pings.push({
           x: other.x,
           z: other.z,
-          strength: other.state === TURTLE_STATE.DIVE ? 0.55 : 1.0,
+          strength: other.state === TURTLE_STATE.DIVE ? 0.65 : 1.0,
           diving: other.state === TURTLE_STATE.DIVE,
         });
       }
     }
     let decoys = 0;
     const start = (sim.tick * 17) % Math.max(1, sim.swarm.count);
-    for (let k = 0; k < sim.swarm.count && decoys < 5; k += 7) {
+    for (let k = 0; k < sim.swarm.count && decoys < 6; k += 7) {
       const i = (start + k) % sim.swarm.count;
       if (sim.swarm.isHuman[i] || !sim.swarm.isAlive(i)) continue;
       if (sim.swarm.z[i] < minWaterZ) continue;
       const st = sim.swarm.state[i];
       if (st === TURTLE_STATE.EGG) continue;
-      if (Math.hypot(sim.swarm.x[i] - a.x, sim.swarm.z[i] - a.z) < 380) {
+      if (Math.hypot(sim.swarm.x[i] - a.x, sim.swarm.z[i] - a.z) < 520) {
         pings.push({
           x: sim.swarm.x[i],
           z: sim.swarm.z[i],
@@ -339,15 +340,17 @@ export function handlePredatorGrabAttempt(sim, a, payload = {}) {
       getBeachHeight(a.x, a.z, sim.layout),
       getWaterHeight(a.x, a.z, sim.matchTime, sim.layout)
     );
-    if (a.y > surfaceAtGull + 46) {
-      sim.io.to(a.id).emit('game_event', {
-        type: 'grab_miss',
-        actorId: a.id,
-        role: a.role,
-        x: a.x,
-        z: a.z,
-        reason: 'too_high',
-      });
+    if (a.y > surfaceAtGull + 54) {
+      if (!payload.autoSkim) {
+        sim.io.to(a.id).emit('game_event', {
+          type: 'grab_miss',
+          actorId: a.id,
+          role: a.role,
+          x: a.x,
+          z: a.z,
+          reason: 'too_high',
+        });
+      }
       return;
     }
   }
@@ -355,10 +358,13 @@ export function handlePredatorGrabAttempt(sim, a, payload = {}) {
   const underwaterStrike = a.role === ROLES.SHARK && a.submerged;
   const wasBurrowed = a.role === ROLES.CRAB && a.burrowed;
   const charged = wasBurrowed && a.ambushTime >= 1.25;
-  a.ambushTime = 0;
-  a.grabCooldown = a.role === ROLES.CRAB ? 1.15 : a.role === ROLES.SHARK ? 1.35 : 0.95;
-  a.burrowed = false;
-  a.snapTimer = 0.35;
+  const isAutoSkim = Boolean(payload.autoSkim);
+  if (!isAutoSkim) {
+    a.ambushTime = 0;
+    a.grabCooldown = a.role === ROLES.CRAB ? 1.1 : a.role === ROLES.SHARK ? 0.95 : 0.85;
+    a.burrowed = false;
+    a.snapTimer = 0.35;
+  }
 
   if (a.role === ROLES.CRAB) {
     a.lungeTimer = wasBurrowed ? 0.30 : 0.22;
@@ -392,8 +398,8 @@ export function handlePredatorGrabAttempt(sim, a, payload = {}) {
   const hX = sim.histX[slot];
   const hZ = sim.histZ[slot];
 
-  const maxOffset = a.role === ROLES.SHARK ? 26 : 22;
-  const maxLunge = a.role === ROLES.SHARK ? 44 : wasBurrowed ? 46 : 38;
+  const maxOffset = a.role === ROLES.SHARK ? 30 : 22;
+  const maxLunge = a.role === ROLES.SHARK ? 52 : wasBurrowed ? 48 : 40;
   let sx = Number.isFinite(payload.startX) ? payload.startX : a.x + (a.role === ROLES.SHARK ? Math.sin(a.yaw) * 10 : 0);
   let sz = Number.isFinite(payload.startZ) ? payload.startZ : a.z + (a.role === ROLES.SHARK ? Math.cos(a.yaw) * 10 : 0);
   const ds = Math.hypot(sx - a.x, sz - a.z);
@@ -414,7 +420,7 @@ export function handlePredatorGrabAttempt(sim, a, payload = {}) {
   }
 
   const baseRadius =
-    a.role === ROLES.SEAGULL ? 25 : a.role === ROLES.SHARK ? 27 : a.role === ROLES.CRAB ? (wasBurrowed ? 27 : 21) : 23;
+    a.role === ROLES.SEAGULL ? 30 : a.role === ROLES.SHARK ? 34 : a.role === ROLES.CRAB ? (wasBurrowed ? 30 : 24) : 26;
   const waveAtPred = a.role === ROLES.SHARK ? getWaveState(sim.matchTime, a.x) : null;
 
   let bestId = -1;
@@ -444,7 +450,8 @@ export function handlePredatorGrabAttempt(sim, a, payload = {}) {
   }
 
   if (bestId === -1) {
-    a.eatLockTimer = 0.45;
+    if (isAutoSkim) return;
+    a.eatLockTimer = 0.40;
     sim.io.to(sim.room.code).emit('game_event', {
       type: 'grab_miss',
       actorId: a.id,
@@ -453,6 +460,11 @@ export function handlePredatorGrabAttempt(sim, a, payload = {}) {
       z: ez,
     });
     return;
+  }
+
+  if (isAutoSkim) {
+    a.grabCooldown = 0.85;
+    a.snapTimer = 0.35;
   }
 
   const profile = CARRY_PROFILES[a.role] || CARRY_PROFILES.seagull;
@@ -625,11 +637,13 @@ export function stepPredatorPlayer(sim, a, dt) {
   const wLen = Math.hypot(wx, wz);
 
   if (a.role === ROLES.SEAGULL) {
-    const steerYaw = camYaw - a.input.moveX * 0.55;
+    const braking = a.input.moveZ < -0.2;
+    const steerYaw = camYaw - a.input.moveX * 0.72;
     let dy = steerYaw - a.yaw;
     while (dy > Math.PI) dy -= Math.PI * 2;
     while (dy < -Math.PI) dy += Math.PI * 2;
-    a.yaw += clamp(dy, -4.4 * dt, 4.4 * dt);
+    const turnRate = braking ? 6.8 : 5.8;
+    a.yaw += clamp(dy, -turnRate * dt, turnRate * dt);
 
     const scared = a.scaredTimer > 0;
     a.diving = Boolean(a.input.attack && a.stuffedTimer <= 0 && !scared && a.carryingId < 0);
@@ -638,39 +652,57 @@ export function stepPredatorPlayer(sim, a, dt) {
     const waterY = getWaterHeight(a.x, a.z, sim.matchTime, sim.layout);
     const surfaceY = Math.max(groundY, waterY);
 
-    if (a.diving) a.diveEnergy = Math.min(82, a.diveEnergy + dt * 68);
-    else a.diveEnergy = Math.max(0, a.diveEnergy - dt * 42);
+    if (a.diving) a.diveEnergy = Math.min(72, a.diveEnergy + dt * 62);
+    else a.diveEnergy = Math.max(0, a.diveEnergy - dt * 44);
 
-    const throttle = a.input.moveZ < -0.2 ? 0.42 : a.input.moveZ > 0.2 ? 1.15 : 0.88;
-    const wetPen = a.wetFeathersTimer > 0 ? 0.72 : 1.0;
-    const airSpeed = ((a.input.sprint ? 128 : 94) * throttle + a.diveEnergy * 0.95) * stallMult * wetPen;
+    // Nimble, readable flight envelope: flare-brake to 38 u/s with S, cruise at 78, stoop up to ~136!
+    const throttle = braking ? 0.45 : a.input.moveZ > 0.2 ? 1.12 : 0.88;
+    const wetPen = a.wetFeathersTimer > 0 ? 0.75 : 1.0;
+    const airSpeed = ((a.input.sprint ? 108 : 78) * throttle + a.diveEnergy * 0.55) * stallMult * wetPen;
 
-    a.vx += (Math.sin(a.yaw) * airSpeed - a.vx) * Math.min(1, dt * 4.2);
-    a.vz += (Math.cos(a.yaw) * airSpeed - a.vz) * Math.min(1, dt * 4.2);
+    a.vx += (Math.sin(a.yaw) * airSpeed - a.vx) * Math.min(1, dt * 5.2);
+    a.vz += (Math.cos(a.yaw) * airSpeed - a.vz) * Math.min(1, dt * 5.2);
     a.x += a.vx * dt;
     a.z += a.vz * dt;
 
     if (scared) {
       a.y += (surfaceY + 138 - a.y) * Math.min(1, dt * 3.5);
     } else if (a.diving) {
-      const steep = clamp(0.65 + Math.max(0, a.pitch) * 0.6, 0.55, 1.35);
-      a.y += (surfaceY + 11 - a.y) * Math.min(1, dt * 4.6 * steep);
+      const steep = clamp(0.75 + Math.max(0, a.pitch) * 0.55, 0.65, 1.35);
+      a.y += (surfaceY + 11.5 - a.y) * Math.min(1, dt * 5.2 * steep);
     } else {
-      const zoomClimb = a.diveEnergy * 0.58;
-      const desiredAgl = a.input.dive ? 142 : a.carryingId >= 0 ? 105 : a.stuffedTimer > 0 ? 38 : 88;
-      a.y += (surfaceY + desiredAgl + zoomClimb - a.y) * Math.min(1, dt * (a.input.dive ? 3.8 : 2.9));
+      const zoomClimb = a.diveEnergy * 0.55;
+      const desiredAgl = a.input.dive ? 136 : a.carryingId >= 0 ? 102 : a.stuffedTimer > 0 ? 38 : 82;
+      a.y += (surfaceY + desiredAgl + zoomClimb - a.y) * Math.min(1, dt * (a.input.dive ? 4.0 : 3.0));
     }
 
-    const minFlyY = surfaceY + 5.8;
+    const overWater = waterY > groundY + 0.5;
+    const minFlyY = surfaceY + (overWater ? 10.2 : 6.0);
     if (a.y < minFlyY) a.y = minFlyY;
     a.vy = (a.y - prevY) / Math.max(0.008, dt);
 
+    // Seamless Hold-LMB Auto-Snatch while skimming low over sand or surf!
+    if (a.diving && a.carryingId < 0 && a.grabCooldown <= 0 && a.eatLockTimer <= 0 && a.y <= surfaceY + 28) {
+      handlePredatorGrabAttempt(sim, a, {
+        autoSkim: true,
+        startX: a.x,
+        startZ: a.z,
+        endX: a.x + Math.sin(a.yaw) * 28,
+        endZ: a.z + Math.cos(a.yaw) * 28,
+      });
+    }
+
     const wave = getWaveState(sim.matchTime, a.x);
-    if (a.z > wave.swashZ + 35 && a.y < waterY + 9.5) {
+    if (
+      overWater &&
+      wave.breakerHeight > 6.5 &&
+      Math.abs(a.z - wave.breakCrestZ) < 22 &&
+      a.y < waterY + 12.0
+    ) {
       if (a.wetFeathersTimer <= 0.1) {
         sim.io.to(sim.room.code).emit('game_event', { type: 'wave_tumble', x: a.x, z: a.z });
       }
-      a.wetFeathersTimer = 2.2;
+      a.wetFeathersTimer = 2.0;
     }
   } else if (a.role === ROLES.CRAB) {
     let dy = camYaw - a.yaw;
@@ -735,7 +767,7 @@ export function stepPredatorPlayer(sim, a, dt) {
       a.vx *= Math.max(0, 1 - dt * 3.8);
       a.vz *= Math.max(0, 1 - dt * 3.8);
     } else {
-      const speed = (a.input.sprint ? 82 : 54) * (a.chaseTimer > 0 ? 1.3 : 1) * (inWet ? 0.72 : 1.0) * stallMult * Math.min(1, wLen);
+      const speed = (a.input.sprint ? 88 : 56) * (a.chaseTimer > 0 ? 1.3 : 1) * (inWet ? 0.72 : 1.0) * stallMult * Math.min(1, wLen);
       const tvx = wLen > 0.02 ? (wx / wLen) * speed : 0;
       const tvz = wLen > 0.02 ? (wz / wLen) * speed : 0;
       a.vx += (tvx - a.vx) * Math.min(1, dt * 8.5);
@@ -760,41 +792,47 @@ export function stepPredatorPlayer(sim, a, dt) {
     a.y = getBeachHeight(a.x, a.z, sim.layout) + 0.05;
     a.vy = (a.y - prevY) / Math.max(0.008, dt);
   } else if (a.role === ROLES.SHARK) {
-    const steerYaw = camYaw - a.input.moveX * 0.65;
+    const steerYaw = camYaw - a.input.moveX * 0.78;
     let dy = steerYaw - a.yaw;
     while (dy > Math.PI) dy -= Math.PI * 2;
     while (dy < -Math.PI) dy += Math.PI * 2;
-    const pivotBoost = a.input.moveZ < -0.2 ? 1.45 : 1.0;
-    a.yaw += clamp(dy, -4.6 * pivotBoost * dt, 4.6 * pivotBoost * dt);
+    const pivotBoost = a.input.moveZ < -0.2 ? 1.65 : a.chaseTimer > 0 ? 1.25 : 1.0;
+    a.yaw += clamp(dy, -6.2 * pivotBoost * dt, 6.2 * pivotBoost * dt);
 
     const wave = getWaveState(sim.matchTime, a.x);
     a.submerged = Boolean(a.input.dive && a.lungeTimer <= 0 && a.breachTimer <= 0);
-    const crestBonus = Math.abs(a.z - wave.breakCrestZ) < 30 ? 1.26 : 1.0;
+    const crestBonus = Math.abs(a.z - wave.breakCrestZ) < 34 ? 1.26 : 1.0;
+    const senseBoost = a.chaseTimer > 0 ? 1.22 : 1.0;
 
     if (a.lungeTimer > 0) {
       a.x += a.vx * dt;
       a.z += a.vz * dt;
-      a.vx *= Math.max(0, 1 - dt * 2.2);
-      a.vz *= Math.max(0, 1 - dt * 2.2);
+      a.vx *= Math.max(0, 1 - dt * 2.1);
+      a.vz *= Math.max(0, 1 - dt * 2.1);
     } else {
-      const throttle = a.input.moveZ < -0.2 ? 0.22 : a.input.moveZ > 0.2 ? 1.05 : 0.48;
-      const speed = (a.input.sprint ? 114 : 78) * throttle * crestBonus * stallMult;
-      a.vx += (Math.sin(a.yaw) * speed - a.vx) * Math.min(1, dt * 4.8);
-      a.vz += (Math.cos(a.yaw) * speed - a.vz) * Math.min(1, dt * 4.8);
+      const throttle = a.input.moveZ < -0.2 ? 0.25 : a.input.moveZ > 0.2 ? 1.08 : 0.55;
+      const speed = (a.input.sprint ? 124 : 84) * throttle * crestBonus * senseBoost * stallMult;
+      // Snappy pelagic carving: combine forward swim thrust with crisp lateral rudder authority!
+      const tvx = Math.sin(a.yaw) * speed + rx * a.input.moveX * speed * 0.28;
+      const tvz = Math.cos(a.yaw) * speed + rz * a.input.moveX * speed * 0.28;
+      a.vx += (tvx - a.vx) * Math.min(1, dt * 6.2);
+      a.vz += (tvz - a.vz) * Math.min(1, dt * 6.2);
       a.x += a.vx * dt;
       a.z += a.vz * dt;
     }
 
     resolveObstacleCollision(a, 7.5, sim.layout);
-    const minZ = Math.max(168, wave.swashZ + 18);
+    const minZ = Math.max(155, wave.swashZ + 10);
     if (a.z < minZ) {
       a.z += (minZ - a.z) * Math.min(1, dt * 10);
       a.vz = Math.max(a.vz, 12);
     }
     const waterY = getWaterHeight(a.x, a.z, sim.matchTime, sim.layout);
     const floorY = getBeachHeight(a.x, a.z, sim.layout) + 4.4;
+    // Deep pelagic diving in the expanded ocean (down to 22u under the surface!)
+    const diveDepth = a.z > 420 ? 22.0 : 14.0;
     const targetY = a.submerged
-      ? Math.max(floorY, waterY - 12.0)
+      ? Math.max(floorY, waterY - diveDepth)
       : Math.max(floorY, waterY - (a.lungeTimer > 0 ? 3.2 : 5.0));
     if (a.breachTimer > 0) {
       a.breachTimer = Math.max(0, a.breachTimer - dt);

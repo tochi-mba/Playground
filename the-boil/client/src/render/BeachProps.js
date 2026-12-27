@@ -1,11 +1,12 @@
 import * as THREE from 'three';
 import { WORLD } from '@shared/constants.js';
 import { createRng, getBeachHeight, getBeachNormal } from '@shared/terrain.js';
+import { buildBiomeLandmarks } from './BiomeLandmarks.js';
 
 /**
  * Builds all sculpted Blender .glb coastal props, instanced dune sea oats,
  * swaying underwater reef kelp, crab burrow throats, beachfront lanterns,
- * half-buried coastal beach mines, and the pelagic Sargassum raft goal.
+ * half-buried coastal beach mines, biome horizon landmarks, and the pelagic Sargassum raft goal.
  */
 export function buildBeachProps(world) {
   buildShingle(world);
@@ -19,28 +20,31 @@ export function buildBeachProps(world) {
   buildMines(world);
   buildRocks(world);
   buildSargassumGoal(world);
+  buildBiomeLandmarks(world);
 }
 
-// Small bands of shell grit and tide-worn stone along the high-water line.
+// Smooth water-worn shell grit and dark tide-polished stones along the high-water line.
 function buildShingle(world) {
   const rng = createRng(48291);
   const stone = new THREE.InstancedMesh(
-    new THREE.IcosahedronGeometry(1, 0),
-    new THREE.MeshStandardMaterial({ roughness: 0.85 }),
-    1800
+    new THREE.IcosahedronGeometry(1, 2),
+    new THREE.MeshStandardMaterial({ roughness: 0.74, metalness: 0.04 }),
+    1400
   );
   const palette = world.biome.id === 'galapagos_dusk'
-    ? [0x312e2a, 0x645449, 0x87786c, 0xb8afa4]
-    : [0x997d62, 0xcfac82, 0x74685d, 0xede1cc];
+    ? [0x232024, 0x3a322d, 0x524842, 0x6d6159]
+    : world.biome.id === 'costa_rica_dawn'
+      ? [0x262220, 0x3b3531, 0x4f4640, 0x6b6058]
+      : [0x7c6a56, 0x9c866b, 0x5e544a, 0xc4b59e];
   const transform = new THREE.Object3D();
   const tint = new THREE.Color();
   for (let i = 0; i < stone.count; i++) {
     const x = (rng() - 0.5) * 1460;
     const z = i % 3 ? 102 + 20 * Math.sin(x * 0.023) + 46 * (rng() - rng()) : -430 + rng() * 530;
-    const size = 0.18 + rng() ** 4 * 1.35;
-    transform.position.set(x, getBeachHeight(x, z, world.layout), z);
-    transform.scale.set(size, size * (0.25 + rng() * 0.3), size * (0.5 + rng() * 0.5));
-    transform.rotation.set(rng() * 0.4, rng() * Math.PI, rng() * 0.25);
+    const size = 0.18 + rng() ** 4 * 1.15;
+    transform.position.set(x, getBeachHeight(x, z, world.layout) - size * 0.14, z);
+    transform.scale.set(size * (0.85 + rng() * 0.4), size * (0.28 + rng() * 0.24), size * (0.65 + rng() * 0.45));
+    transform.rotation.set(rng() * 0.25, rng() * Math.PI, rng() * 0.2);
     transform.updateMatrix();
     stone.setMatrixAt(i, transform.matrix);
     stone.setColorAt(i, tint.setHex(palette[Math.floor(rng() * palette.length)]));
@@ -188,22 +192,36 @@ function buildSeaweed(world) {
 }
 
 function buildSeaOatsInstanced(world) {
-  const segs = 5;
-  const bladeGeo = new THREE.PlaneGeometry(1.1, 28, 1, segs);
-  bladeGeo.translate(0, 14, 0);
+  const segs = 6;
+  const bladeGeo = new THREE.PlaneGeometry(1.65, 25, 1, segs);
+  bladeGeo.translate(0, 12.5, 0);
   const bp = bladeGeo.attributes.position;
   for (let i = 0; i < bp.count; i++) {
     const y = bp.getY(i);
-    const t = y / 28;
-    const taper = Math.pow(Math.max(0.05, 1.0 - t * 0.92), 0.72);
+    const t = y / 25;
+    const taper = Math.pow(Math.max(0.06, 1.0 - t * 0.88), 0.65);
     bp.setX(i, bp.getX(i) * taper);
-    bp.setZ(i, Math.pow(t, 1.85) * 9.5);
+    // Graceful arching coastal sea-oat blade curving outward in the breeze (no dead vertical sticks!)
+    bp.setY(i, y * (1.0 - Math.pow(t, 2.6) * 0.30));
+    bp.setZ(i, Math.pow(t, 1.55) * 18.5);
   }
   bladeGeo.computeVertexNormals();
 
   const bladeMat = new THREE.MeshStandardMaterial({
-    color: world.biome.id === 'costa_rica_dawn' ? 0x6f6848 : 0x867b56,
-    roughness: 0.86,
+    color:
+      world.biome.id === 'costa_rica_dawn'
+        ? 0x4b8f4e
+        : world.biome.id === 'galapagos_dusk'
+          ? 0x8e7c58
+          : 0xb5a67c,
+    emissive:
+      world.biome.id === 'costa_rica_dawn'
+        ? 0x1a3818
+        : world.biome.id === 'galapagos_dusk'
+          ? 0x2a1c14
+          : 0x162028,
+    emissiveIntensity: 0.38,
+    roughness: 0.72,
     metalness: 0.0,
     side: THREE.DoubleSide,
   });
@@ -258,7 +276,9 @@ function buildSeaOatsInstanced(world) {
       dummy.updateMatrix();
       inst.setMatrixAt(idx, dummy.matrix);
 
-      color.setHSL(0.12 + (k % 5) * 0.012, 0.24, 0.34 + (k % 7) * 0.025);
+      const baseHue =
+        world.biome.id === 'costa_rica_dawn' ? 0.34 : world.biome.id === 'galapagos_dusk' ? 0.08 : 0.12;
+      color.setHSL(baseHue + (k % 5) * 0.014, world.biome.id === 'costa_rica_dawn' ? 0.42 : 0.24, 0.34 + (k % 7) * 0.025);
       inst.setColorAt(idx, color);
       idx++;
     }
@@ -317,7 +337,7 @@ function buildUnderwaterKelp(world) {
     world.kelpShader = shader;
   };
 
-  const tufts = 42;
+  const tufts = 56;
   const bladesPerTuft = 12;
   const total = tufts * bladesPerTuft;
   const inst = new THREE.InstancedMesh(frondGeo, kelpMat, total);
@@ -328,8 +348,8 @@ function buildUnderwaterKelp(world) {
   for (let t = 0; t < tufts; t++) {
     const u1 = (t * 0.6180339887) % 1;
     const u2 = ((t * 17 + 5) * 0.381966) % 1;
-    const tx = -540 + u1 * 1080;
-    const tz = 250 + u2 * 240;
+    const tx = -580 + u1 * 1160;
+    const tz = 250 + u2 * 405;
     for (let k = 0; k < bladesPerTuft; k++) {
       const a = (k / bladesPerTuft) * Math.PI * 2 + t * 0.7;
       const r = Math.sqrt((k + 0.4) / bladesPerTuft) * 9.5;
@@ -486,16 +506,16 @@ function buildRocks(world) {
   const tex = world.assets?.textures || {};
   const model = world.assets?.models?.rock || null;
   const rockTint =
-    world.biome.id === 'galapagos_dusk' ? 0x625e66 : world.biome.id === 'costa_rica_dawn' ? 0x726962 : 0x928a7f;
+    world.biome.id === 'galapagos_dusk' ? 0x26232c : world.biome.id === 'costa_rica_dawn' ? 0x3f3936 : 0x9e9588;
   const rockMat = new THREE.MeshStandardMaterial({
     color: rockTint,
     map: tex.rockAlbedo || null,
     normalMap: tex.rockNormal || null,
     normalScale: new THREE.Vector2(1.4, 1.4),
     roughnessMap: tex.rockRoughness || null,
-    roughness: 0.90,
-    metalness: 0.02,
-    envMapIntensity: 0.38,
+    roughness: world.biome.id === 'galapagos_dusk' ? 0.72 : 0.90,
+    metalness: world.biome.id === 'galapagos_dusk' ? 0.08 : 0.02,
+    envMapIntensity: world.biome.id === 'galapagos_dusk' ? 0.56 : 0.38,
     vertexColors: Boolean(model),
   });
 
