@@ -64,6 +64,7 @@ class DrumDeckApp {
 
     this.motion = new DS4MotionController({
       threshold: this.prefs.swingThreshold100 ?? 45,
+      mode: this.prefs.motionMode || 'hybrid',
       onControl: (controlId, vel) => this.gamepad.handleExternalControl(controlId, vel),
       onStatus: (st) => this._renderMotionStatus(st),
     });
@@ -202,9 +203,22 @@ class DrumDeckApp {
     } else if (builtIn) {
       this.gamepad.loadProfileBindings(builtIn.bindings);
       this.prefs.activeProfileId = builtIn.id;
+      if (profileId === 'pen_drummer_desk') {
+        this.prefs.motionMode = 'thump';
+        this.motion.setMode('thump');
+        const modeEl = $('motion-mode');
+        if (modeEl) modeEl.value = 'thump';
+      }
       if (!silent) {
-        if ((profileId === 'swing_bass_drummer' || profileId === 'touchpad_express') && !this.motion.connected) {
+        if (
+          (profileId === 'swing_bass_drummer' ||
+            profileId === 'touchpad_express' ||
+            profileId === 'pen_drummer_desk') &&
+          !this.motion.connected
+        ) {
           this.toast('Click "Motion / Pad" to enable controller swing & touchpad zones!');
+        } else if (profileId === 'pen_drummer_desk') {
+          this.toast('Palm Thump mode ON — thump controller on your palm or desk for Kick!');
         } else {
           this.toast(`Controls: ${builtIn.name}`);
         }
@@ -343,6 +357,15 @@ class DrumDeckApp {
       $('btn-rumble').classList.toggle('active', this.gamepad.rumbleEnabled);
     });
 
+    const modeEl = $('motion-mode');
+    if (modeEl) {
+      modeEl.value = this.prefs.motionMode || 'hybrid';
+      modeEl.addEventListener('change', (e) => {
+        this.prefs.motionMode = e.target.value;
+        savePrefs(this.prefs);
+        this.motion.setMode(e.target.value);
+      });
+    }
     const threshEl = $('swing-thresh');
     const threshValEl = $('swing-val');
     if (threshEl) {

@@ -75,6 +75,11 @@
             </div>
             <div class="motion-cluster">
               <button id="btn-motion" class="btn btn-ghost btn-sm" title="Connect PlayStation Gyro Swing & Touchpad via WebHID">Motion / Pad</button>
+              <select id="motion-mode" class="mini-select" title="Motion detection feel">
+                <option value="hybrid">Swing+Thump</option>
+                <option value="thump">Palm Thump</option>
+                <option value="swing">Fast Shake</option>
+              </select>
               <label class="swing-ctl" title="Swing Threshold (1 = ultra-sensitive flick, 100 = hard deliberate swing)">
                 <span>SWING</span>
                 <input id="swing-thresh" type="range" min="1" max="100" step="1" value="45" />

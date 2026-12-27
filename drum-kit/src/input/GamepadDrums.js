@@ -350,6 +350,25 @@ export const DEFAULT_CONTROL_PROFILES = {
       tom_floor: ['btn_13'],
     },
   },
+  pen_drummer_desk: {
+    id: 'pen_drummer_desk',
+    name: 'Pen Drummer · Palm Bass & Desk Tap',
+    description: 'Thump controller on palm/desk for Kick · L1/L2 Hats · □/R1 Snare Rolls · R2 Pen Click · Touchpad Slaps!',
+    bindings: {
+      kick: ['swing_bass', 'btn_10'],
+      hihat_closed: ['btn_4'],
+      hihat_open: ['btn_6'],
+      hihat_pedal: ['btn_0'],
+      snare: ['btn_2', 'btn_5', 'tp_left'],
+      rimshot: ['btn_7'],
+      clap: ['tp_right', 'btn_14'],
+      crash: ['tp_click', 'btn_17', 'btn_3'],
+      ride: ['btn_1'],
+      tom_high: ['btn_12'],
+      tom_mid: ['tp_swipe', 'btn_15'],
+      tom_floor: ['btn_13'],
+    },
+  },
 };
 
 /**

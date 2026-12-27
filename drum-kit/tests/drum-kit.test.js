@@ -130,12 +130,14 @@ describe('DRUM DECK — DS4Windows input, kits, hybrid mixing & loop math', () =
     assert.equal(quantizeBeatOffset(1.13, 8, 4), 1.25);
   });
 
-  it('ships 10 complete intuitive control presets including Swing-for-Bass and Touchpad', () => {
+  it('ships 11 complete intuitive control presets including Swing-for-Bass, Touchpad & Pen Drummer', () => {
     const profiles = Object.values(DEFAULT_CONTROL_PROFILES);
-    assert.equal(profiles.length, 10);
+    assert.equal(profiles.length, 11);
     assert.ok(DEFAULT_CONTROL_PROFILES.swing_bass_drummer.bindings.kick.includes('swing_bass'));
     assert.ok(DEFAULT_CONTROL_PROFILES.touchpad_express.bindings.snare.includes('tp_left'));
     assert.ok(DEFAULT_CONTROL_PROFILES.touchpad_express.bindings.clap.includes('tp_right'));
+    assert.ok(DEFAULT_CONTROL_PROFILES.pen_drummer_desk.bindings.kick.includes('swing_bass'));
+    assert.ok(DEFAULT_CONTROL_PROFILES.pen_drummer_desk.bindings.snare.includes('tp_left'));
     for (const p of profiles) {
       for (const v of DRUM_VOICES) {
         assert.ok(
@@ -165,21 +167,26 @@ describe('DRUM DECK — DS4Windows input, kits, hybrid mixing & loop math', () =
     assert.ok(Math.abs(parsed.gx - 180) < 0.2);
 
     // Casual light shake MUST NOT fire bass hit at default threshold 45
-    const det = new DeliberateSwingDetector({ threshold: 45 });
+    const det = new DeliberateSwingDetector({ threshold: 45, mode: 'swing' });
     const rest = { gx: 0, gy: 0, gz: 0, ax: 0, ay: -1, az: 0 };
     det.update(rest, 0);
     const shake = { gx: 65, gy: 40, gz: 25, ax: 0.28, ay: -0.92, az: 0.22 };
     assert.equal(det.update(shake, 20).fired.length, 0);
     assert.equal(det.update(shake, 40).fired.length, 0);
 
-    // 1-frame tap spike MUST NOT fire either
+    // 1-frame spike MUST be filtered in swing mode
     const hardSwing = { gx: 380, gy: 120, gz: 40, ax: 0.3, ay: -2.4, az: 1.5 };
-    assert.equal(det.update(hardSwing, 60).fired.length, 0, 'Single spike frame must be filtered');
+    assert.equal(det.update(hardSwing, 60).fired.length, 0, 'Single spike frame must be filtered in swing mode');
     // Sustained 2nd frame FIRES deliberate swing_bass!
     const s2 = det.update(hardSwing, 76);
     assert.equal(s2.fired.length, 1);
     assert.equal(s2.fired[0].controlId, 'swing_bass');
     assert.ok(s2.fired[0].velocity >= 0.55);
+
+    // Hybrid (Swing+Thump) mode fires in 1 frame on a sharp palm/desk thump!
+    const hyb = new DeliberateSwingDetector({ threshold: 45, mode: 'hybrid' });
+    hyb.update(rest, 0);
+    assert.equal(hyb.update(hardSwing, 20).fired[0]?.controlId, 'swing_bass');
 
     // Follow-through rebound stays suppressed during cooldown
     assert.equal(det.update(hardSwing, 120).fired.length, 0);
@@ -198,6 +205,31 @@ describe('DRUM DECK — DS4Windows input, kits, hybrid mixing & loop math', () =
 
     // Threshold marker scales monotonically across 1 -> 45 -> 100
     assert.ok(hair.threshold01 < det.threshold01 && det.threshold01 < strict.threshold01);
+
+    // Fast back-and-forth shake (reversal every 60ms) tracks hand speed 1:1!
+    const fast = new DeliberateSwingDetector({ threshold: 40, mode: 'swing' });
+    fast.update(rest, 0);
+    let fastHits = 0;
+    for (let k = 0; k < 6; k++) {
+      const sign = k % 2 === 0 ? 1 : -1;
+      const sample = { gx: 340 * sign, gy: 0, gz: 0, ax: 0, ay: -1 + 1.8 * sign, az: 0.9 * sign };
+      fastHits += fast.update(sample, 100 + k * 60).fired.length;
+      fastHits += fast.update(sample, 112 + k * 60).fired.length;
+    }
+    assert.ok(fastHits >= 4, `Fast back-and-forth shake should track rapidly (got ${fastHits} hits)`);
+
+    // Palm Thump mode: rapid double-kick thumps (65ms apart) fire cleanly, pure tilt/rotation stays silent!
+    const palm = new DeliberateSwingDetector({ threshold: 35, mode: 'thump' });
+    palm.update(rest, 0);
+    // Pure smooth gyro tilt with zero accel spike -> 0 hits
+    assert.equal(palm.update({ gx: 400, gy: 300, gz: 200, ax: 0, ay: -1, az: 0 }, 20).fired.length, 0);
+    // Sharp thump 1
+    assert.equal(palm.update({ gx: 20, gy: 0, gz: 0, ax: 0, ay: -2.4, az: 0 }, 50).fired[0]?.controlId, 'swing_bass');
+    // Return-to-rest springback (inside 42ms mask) + true zero-jerk valley
+    palm.update(rest, 75);
+    palm.update(rest, 95);
+    // Sharp thump 2 only 65ms later!
+    assert.equal(palm.update({ gx: 15, gy: 0, gz: 0, ax: 0, ay: -2.3, az: 0 }, 115).fired[0]?.controlId, 'swing_bass');
 
     // Touchpad zones: left tap, right tap, horizontal sweep
     const tp = new TouchpadZoneDetector();

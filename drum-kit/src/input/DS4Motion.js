@@ -68,32 +68,61 @@ export function parseDS4Report(reportId, dataView) {
 const METER_MAX = 4.6;
 
 export class DeliberateSwingDetector {
-  constructor({ threshold = 45 } = {}) {
+  constructor({ threshold = 45, mode = 'hybrid' } = {}) {
+    this.mode = 'hybrid';
     this.setThreshold(threshold);
+    this.setMode(mode);
     this._gravX = 0;
     this._gravY = -1;
     this._gravZ = 0;
+    this._prevAx = 0;
+    this._prevAy = -1;
+    this._prevAz = 0;
     this._gravInit = false;
     this._armed = true;
     this._consecAbove = 0;
     this._lastFireAt = -Infinity;
-    this._peakAxes = { gx: 0, gz: 0, linMag: 0 };
+    this._lastPeak = 0;
+    this._lastDir = [0, 0, 0];
+    this._sawValley = false;
+  }
+
+  setMode(mode = 'hybrid') {
+    this.mode = mode === 'thump' || mode === 'swing' ? mode : 'hybrid';
+    this.maskMs = this.mode === 'thump' ? 42 : this.mode === 'swing' ? 48 : 52;
   }
 
   setThreshold(level = 45) {
     this.threshold = Math.max(1, Math.min(100, Math.round(Number(level) || 45)));
-    // Perceptual 1–100 curve: 1 = hair-trigger flick (0.22), 45 = deliberate swing (1.68), 100 = hard slam (4.60)
+    // Perceptual 1–100 curve: 1 = hair-trigger flick/tap (0.18), 45 = deliberate (1.65), 100 = hard slam (4.60)
     const t = (this.threshold - 1) / 99;
-    this.threshScore = 0.22 + Math.pow(t, 1.35) * 4.38;
-    this.minFrames = this.threshold <= 15 ? 1 : 2;
-    this.cooldownMs =
-      this.threshold <= 20
-        ? 115
-        : Math.round(115 + Math.min(1, (this.threshold - 20) / 35) * 75);
+    this.threshScore = 0.18 + Math.pow(t, 1.35) * 4.42;
+    this.minFrames = this.threshold <= 25 ? 1 : 2;
   }
 
   get threshold01() {
     return Math.max(0.04, Math.min(1, this.threshScore / METER_MAX));
+  }
+
+  _classifyControl(gx, gy, gz) {
+    if (this.mode === 'thump') return 'swing_bass';
+    const latRatio = Math.abs(gz) / (Math.abs(gx) + Math.abs(gy) + Math.abs(gz) + 1);
+    if (latRatio > 0.68 && Math.abs(gz) > 260) {
+      return gz > 0 ? 'swing_left' : 'swing_right';
+    }
+    return 'swing_bass';
+  }
+
+  _fire(drive, gx, gy, gz, curVec, nowMs, fired) {
+    const excess = (drive - this.threshScore) / Math.max(0.75, this.threshScore * 0.85);
+    const velocity = Math.max(0.5, Math.min(1.0, 0.52 + excess * 0.48));
+    fired.push({ controlId: this._classifyControl(gx, gy, gz), velocity });
+    this._armed = false;
+    this._sawValley = false;
+    this._consecAbove = 0;
+    this._lastFireAt = nowMs;
+    this._lastPeak = drive;
+    this._lastDir = curVec;
   }
 
   update(sample, nowMs = Date.now()) {
@@ -102,62 +131,89 @@ export class DeliberateSwingDetector {
       this._gravX = ax;
       this._gravY = ay;
       this._gravZ = az;
+      this._prevAx = ax;
+      this._prevAy = ay;
+      this._prevAz = az;
       this._gravInit = true;
     } else {
-      // Slow gravity EMA so holding controller tilted in your lap stays zero-centered
       const alpha = 0.06;
       this._gravX += (ax - this._gravX) * alpha;
       this._gravY += (ay - this._gravY) * alpha;
       this._gravZ += (az - this._gravZ) * alpha;
     }
 
+    const dAx = ax - this._prevAx;
+    const dAy = ay - this._prevAy;
+    const dAz = az - this._prevAz;
+    this._prevAx = ax;
+    this._prevAy = ay;
+    this._prevAz = az;
+
     const linX = ax - this._gravX;
     const linY = ay - this._gravY;
     const linZ = az - this._gravZ;
     const linMag = Math.hypot(linX, linY, linZ);
-    const gyroMag = Math.hypot(gx, gy, gz) / 220; // ~220 deg/s = 1.0 score unit
+    const gyroMag = Math.hypot(gx, gy, gz) / 210;
 
-    const score = linMag * 0.72 + gyroMag * 0.58;
-    const energy01 = Math.max(0, Math.min(1, score / METER_MAX));
+    // Two distinct physical signals:
+    // 1) jerk: sharp palm/desk thump impulse (fires in 4ms with zero wrist rotation!)
+    // 2) swing: gravity-compensated arc + gyro energy for fast back-and-forth shakes
+    const jerk = Math.hypot(dAx, dAy, dAz);
+    const swing = linMag * 0.65 + gyroMag * 0.60;
+    const drive =
+      this.mode === 'thump'
+        ? jerk * 1.30
+        : this.mode === 'swing'
+          ? swing
+          : Math.max(swing, jerk * 1.18);
+
+    const rawVec =
+      this.mode === 'thump'
+        ? [dAx, dAy, dAz]
+        : [linX + gx / 260, linY + gy / 260, linZ + gz / 260];
+    const vecMag = Math.hypot(rawVec[0], rawVec[1], rawVec[2]);
+    const curVec = vecMag > 0.05 ? [rawVec[0] / vecMag, rawVec[1] / vecMag, rawVec[2] / vecMag] : [0, 0, 0];
+
+    const energy01 = Math.max(0, Math.min(1, drive / METER_MAX));
     const threshold01 = this.threshold01;
     const fired = [];
+    const maskOk = nowMs - this._lastFireAt >= this.maskMs;
 
-    const cooldownOk = nowMs - this._lastFireAt >= this.cooldownMs;
     if (!this._armed) {
-      // Require energy to drop cleanly below 45% of threshold so follow-through rebound never double-hits
-      if (score < this.threshScore * 0.45 && cooldownOk) {
-        this._armed = true;
-        this._consecAbove = 0;
+      // Track valley drop even during maskMs so rapid palm double-kicks fire immediately once mask clears!
+      const valley = Math.max(this.threshScore * 0.55, this._lastPeak * 0.48);
+      if (drive < valley) this._sawValley = true;
+
+      // Fast shake reversal: hand whipped opposite direction -> track 1:1 at ANY speed!
+      const dot = curVec[0] * this._lastDir[0] + curVec[1] * this._lastDir[1] + curVec[2] * this._lastDir[2];
+      const reversed =
+        this.mode !== 'thump' &&
+        maskOk &&
+        drive >= this.threshScore &&
+        vecMag > 0.05 &&
+        dot < -0.35;
+      if (reversed) {
+        this._fire(drive, gx, gy, gz, curVec, nowMs, fired);
+        return { energy01, threshold01, fired };
       }
-      return { energy01, threshold01, fired };
+      if (this._sawValley && maskOk) {
+        this._armed = true;
+        this._sawValley = false;
+        this._consecAbove = 0;
+      } else {
+        return { energy01, threshold01, fired };
+      }
     }
 
-    if (score >= this.threshScore && cooldownOk) {
+    if (drive >= this.threshScore && maskOk) {
       this._consecAbove++;
-      this._peakAxes.gx = gx;
-      this._peakAxes.gz = gz;
-      this._peakAxes.linMag = Math.max(this._peakAxes.linMag, linMag);
-
-      // Require sustained motion (>=2 frames above 15, or 1 frame when set ultra-sensitive 1..15!)
-      if (this._consecAbove >= this.minFrames) {
-        const excess = (score - this.threshScore) / Math.max(0.8, this.threshScore * 0.85);
-        const velocity = Math.max(0.55, Math.min(1.0, 0.58 + excess * 0.42));
-
-        // Lateral hard whip -> swing_left / swing_right; forward/back or vertical arc -> swing_bass
-        const latRatio = Math.abs(gz) / (Math.abs(gx) + Math.abs(gy) + Math.abs(gz) + 1);
-        let controlId = 'swing_bass';
-        if (latRatio > 0.68 && Math.abs(gz) > 260) {
-          controlId = gz > 0 ? 'swing_left' : 'swing_right';
-        }
-        fired.push({ controlId, velocity });
-        this._armed = false;
-        this._consecAbove = 0;
-        this._lastFireAt = nowMs;
-        this._peakAxes.linMag = 0;
+      const sharpThump = (this.mode === 'thump' || this.mode === 'hybrid') && jerk * 1.18 >= this.threshScore;
+      const needed = sharpThump || this.mode === 'thump' ? 1 : this.minFrames;
+      if (this._consecAbove >= needed) {
+        this._fire(drive, gx, gy, gz, curVec, nowMs, fired);
       }
     } else {
       this._consecAbove = 0;
-      this._peakAxes.linMag = 0;
     }
 
     return { energy01, threshold01, fired };
@@ -203,13 +259,13 @@ export class TouchpadZoneDetector {
 }
 
 export class DS4MotionController {
-  constructor({ threshold = 45, onControl, onStatus } = {}) {
+  constructor({ threshold = 45, mode = 'hybrid', onControl, onStatus } = {}) {
     this.onControl = onControl;
     this.onStatus = onStatus;
     this.device = null;
     this.connected = false;
     this.deviceName = '';
-    this.swing = new DeliberateSwingDetector({ threshold });
+    this.swing = new DeliberateSwingDetector({ threshold, mode });
     this.touchpad = new TouchpadZoneDetector();
     this._lastStatusAt = 0;
     this._onReport = (ev) => this._handleReport(ev);
@@ -221,6 +277,11 @@ export class DS4MotionController {
 
   setThreshold(level) {
     this.swing.setThreshold(level);
+    this._emitStatus(0, this.swing.threshold01);
+  }
+
+  setMode(mode) {
+    this.swing.setMode(mode);
     this._emitStatus(0, this.swing.threshold01);
   }
 
