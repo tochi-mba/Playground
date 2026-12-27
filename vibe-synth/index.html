@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>VIBE SYNTH — Singing Controller Studio</title>
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b0e14'/%3E%3Cpath d='M4 16 Q10 6 16 16 T28 16' fill='none' stroke='%23f59e0b' stroke-width='3'/%3E%3Ccircle cx='16' cy='16' r='3' fill='%2334d399'/%3E%3C/svg%3E"
+    />
+    <link rel="stylesheet" href="./src/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="brand-cluster">
+          <div class="brand-mark" aria-hidden="true"></div>
+          <div>
+            <h1 class="brand-title">VIBE SYNTH</h1>
+            <p class="brand-sub">SINGING CONTROLLER STUDIO</p>
+          </div>
+          <div id="pad-pill" class="pill off"><span class="dot"></span><span id="pad-pill-text">Press any controller button</span></div>
+          <div id="mic-pill" class="pill off"><span class="dot"></span><span id="mic-pill-text">Mic idle</span></div>
+        </div>
+
+        <div class="top-controls">
+          <label class="inline-ctl" title="Brief boost on note-up and brake on note-down for crisp ERM pitch changes">
+            <input id="opt-kickstart" type="checkbox" checked />
+            <span>Kickstart Boost</span>
+          </label>
+          <label class="inline-ctl" title="0% = pure controller buzz only!">
+            <span>SPEAKER</span>
+            <input id="opt-speaker" type="range" min="0" max="1" step="0.02" value="0" />
+            <span id="opt-speaker-val" class="mono">0%</span>
+          </label>
+        </div>
+      </header>
+
+      <main class="studio-grid">
+        <!-- Module 1: Mic Auto-Tune Lab -->
+        <section class="card tune-card">
+          <div class="card-head">
+            <div>
+              <h2>1 · Mic Auto-Tune Lab</h2>
+              <p class="sub">Rest your controller flat on a wooden desk right beside your mic, then press Auto-Tune.</p>
+            </div>
+            <div class="btn-row">
+              <select id="tune-scope" aria-label="Motors to calibrate">
+                <option value="weak">Right Motor (Melody)</option>
+                <option value="both">Both Motors (Melody + Bass)</option>
+              </select>
+              <button id="btn-autotune" class="btn btn-amber">Auto-Tune with Mic</button>
+              <button id="btn-reset-cal" class="btn btn-ghost btn-sm">Reset Default</button>
+            </div>
+          </div>
+
+          <div class="tune-body">
+            <div class="graph-wrap">
+              <canvas id="cal-canvas" width="600" height="230" aria-label="PWM to Frequency Calibration Curve"></canvas>
+              <div class="range-bar">
+                <span id="range-weak" class="badge amber">Melody Range: —</span>
+                <span id="range-strong" class="badge cyan">Bass Range: —</span>
+                <span id="tune-status" class="mono muted">Ready (Default DualShock 4 curve active)</span>
+              </div>
+            </div>
+
+            <div class="motor-side">
+              <div class="live-pitch-box">
+                <span class="micro-lbl">LIVE MIC PITCH</span>
+                <div class="pitch-readout">
+                  <span id="mic-note">—</span>
+                  <span id="mic-hz" class="mono">0.0 Hz</span>
+                </div>
+                <div class="conf-track"><div id="mic-conf-fill" class="conf-fill"></div></div>
+              </div>
+
+              <div class="motor-meter">
+                <div class="meter-head"><span>Right Motor (Melody)</span><span id="pwm-weak-txt" class="mono">0%</span></div>
+                <div class="pwm-track"><div id="pwm-weak-bar" class="pwm-fill amber"></div></div>
+                <input id="manual-weak" type="range" min="0" max="1" step="0.01" value="0" aria-label="Test Right Motor PWM" />
+              </div>
+
+              <div class="motor-meter">
+                <div class="meter-head"><span>Left Motor (Bass)</span><span id="pwm-strong-txt" class="mono">0%</span></div>
+                <div class="pwm-track"><div id="pwm-strong-bar" class="pwm-fill cyan"></div></div>
+                <input id="manual-strong" type="range" min="0" max="1" step="0.01" value="0" aria-label="Test Left Motor PWM" />
+              </div>
+              <button id="btn-stop-motors" class="btn btn-danger btn-sm">Silence Motors</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Module 2: Song Deck & MP3-to-Vibe Converter -->
+        <section class="card deck-card">
+          <div class="card-head">
+            <div class="tab-bar" role="tablist">
+              <button id="tab-songs" class="tab active" role="tab">2 · Built-In Songs</button>
+              <button id="tab-mp3" class="tab" role="tab">MP3 / WAV / OGG File</button>
+            </div>
+            <span id="now-playing-note" class="badge mint">Note: —</span>
+          </div>
+
+          <!-- Built-In Songs Panel -->
+          <div id="panel-songs" class="deck-panel">
+            <div id="song-grid" class="song-grid"></div>
+            <div class="transport-row">
+              <button id="btn-song-play" class="btn btn-amber">▶ Play Song</button>
+              <button id="btn-song-stop" class="btn btn-ghost">■ Stop</button>
+              <div class="progress-track"><div id="song-progress-fill" class="progress-fill"></div></div>
+              <label class="inline-ctl">
+                <span>TEMPO</span>
+                <input id="song-tempo" type="range" min="0.5" max="1.5" step="0.05" value="1" />
+                <span id="song-tempo-val" class="mono">1.00×</span>
+              </label>
+              <label class="inline-ctl">
+                <span>KEY</span>
+                <input id="song-transpose" type="range" min="-12" max="12" step="1" value="0" />
+                <span id="song-transpose-val" class="mono">0st</span>
+              </label>
+            </div>
+          </div>
+
+          <!-- MP3 / Audio Upload Panel -->
+          <div id="panel-mp3" class="deck-panel hidden">
+            <div id="mp3-dropzone" class="dropzone">
+              <input id="mp3-file-input" type="file" accept="audio/*" class="hidden" />
+              <strong id="mp3-label">Drop any MP3, WAV, or OGG file here — or click to pick</strong>
+              <span class="muted">We extract melody pitch + bass punch into vibration frames in your browser (nothing uploaded).</span>
+            </div>
+
+            <canvas id="mp3-canvas" width="600" height="86" aria-label="Extracted melody pitch and bass energy"></canvas>
+
+            <div class="transport-row">
+              <button id="btn-mp3-play" class="btn btn-cyan" disabled>▶ Play Vibe</button>
+              <button id="btn-mp3-stop" class="btn btn-ghost" disabled>■ Stop</button>
+              <select id="mp3-mode" aria-label="MP3 vibration mode">
+                <option value="melody_bass">Melody + Bass (Tuned)</option>
+                <option value="subwoofer">Haptic Subwoofer (Rhythm)</option>
+              </select>
+              <div id="mp3-seek-track" class="progress-track clickable"><div id="mp3-progress-fill" class="progress-fill cyan"></div></div>
+              <span id="mp3-time" class="mono muted">0:00 / 0:00</span>
+            </div>
+          </div>
+        </section>
+
+        <!-- Module 3: Live Playable Desk Piano -->
+        <section class="card piano-card">
+          <div class="card-head">
+            <div>
+              <h2>3 · Playable Controller Piano</h2>
+              <p class="sub">Click keys or use keyboard <kbd>A W S E D F T G Y H U J K</kbd>. Green glow = native motor range (others octave-fold cleanly!).</p>
+            </div>
+            <span id="piano-readout" class="badge amber">Hold a note to sing</span>
+          </div>
+          <div id="piano-bench" class="piano-bench"></div>
+        </section>
+      </main>
+    </div>
+
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+    <script type="module" src="./src/main.js"></script>
+  </body>
+</html>

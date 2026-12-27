@@ -1,0 +1,15 @@
+{
+  "name": "vibe-synth",
+  "version": "1.0.0",
+  "description": "Mic-calibrated singing controller vibration synthesizer with YIN pitch auto-tuning, built-in songs, live piano, and MP3-to-vibration playback.",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --port 3002 --host",
+    "build": "vite build",
+    "start": "node server.js",
+    "test": "node --test tests/*.test.js"
+  },
+  "devDependencies": {
+    "vite": "^8.4.6"
+  }
+}
